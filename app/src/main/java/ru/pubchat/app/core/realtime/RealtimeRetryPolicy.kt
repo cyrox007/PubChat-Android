@@ -7,6 +7,9 @@ import kotlin.math.min
  * remains authoritative; a rejected session or membership is not retried.
  */
 internal object RealtimeRetryPolicy {
+    const val UPGRADE_TIMEOUT_MILLIS = 15_000L
+    const val READY_TIMEOUT_MILLIS = 25_000L
+
     fun delayMillis(attempt: Int, jitter: Double = 0.5): Long {
         val exponential = 1_000L shl attempt.coerceIn(0, 5)
         val base = min(30_000L, exponential)
@@ -16,5 +19,9 @@ internal object RealtimeRetryPolicy {
     }
 
     fun terminalHttpStatus(status: Int?): Boolean = status in setOf(401, 403, 404)
-    fun terminalCloseCode(code: Int): Boolean = code == 4001 || code == 1008
+    fun terminalCloseCode(code: Int, reason: String = ""): Boolean = when (code) {
+        4001, 4003, 1008 -> true
+        4401 -> reason !in setOf("Invalid or expired realtime ticket", "Realtime authentication timed out")
+        else -> false
+    }
 }
