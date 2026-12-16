@@ -38,6 +38,10 @@ import ru.pubchat.app.core.realtime.SpaceRealtimeClient
 import ru.pubchat.app.core.realtime.RealtimeRetryPolicy
 import ru.pubchat.app.core.session.SessionStore
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 sealed interface AppState {
     data object Booting : AppState
@@ -69,6 +73,11 @@ class AppController(context: Context) {
         refreshCookie = { session.refreshCookie() },
     )
     private val executor = Executors.newSingleThreadExecutor()
+    // Ticket requests must not queue behind media, history or unrelated REST work.
+    private val spaceTicketExecutor = ticketExecutor()
+    private val messengerTicketExecutor = ticketExecutor()
+    private var spaceRequestTask: Future<*>? = null
+    private var messengerRequestTask: Future<*>? = null
     private val main = Handler(Looper.getMainLooper())
     private var realtime: SpaceRealtimeClient? = null
     private var callSocket: CallSignaling? = null
@@ -110,8 +119,8 @@ class AppController(context: Context) {
     // resurrecting a room or messenger after navigation/logout.
     private var spaceSubscription: SpaceSubscription? = null
     private var messengerSubscription: MessengerSubscription? = null
-    private var spaceEpoch = 0L
-    private var messengerEpoch = 0L
+    @Volatile private var spaceEpoch = 0L
+    @Volatile private var messengerEpoch = 0L
     private var spaceConnecting = false
     private var spaceInitialized = false
     private var messengerConnecting = false
@@ -157,11 +166,11 @@ class AppController(context: Context) {
 
     private fun reconnectOnNetworkReturn() {
         if (!foreground) return
-        if (spaceSubscription != null && !spaceConnecting && spaceStatus in setOf("disconnected", "reconnecting")) {
+        if (spaceSubscription != null && realtime == null && !spaceConnecting && spaceStatus in setOf("disconnected", "reconnecting")) {
             cancelSpaceRetry()
             connectSpace(spaceEpoch, initial = !spaceInitialized)
         }
-        if (messengerSubscription != null && !messengerConnecting && messengerStatus in setOf("disconnected", "reconnecting")) {
+        if (messengerSubscription != null && messengerRealtime == null && !messengerConnecting && messengerStatus in setOf("disconnected", "reconnecting")) {
             cancelMessengerRetry()
             connectMessengerSocket(messengerEpoch)
         }
@@ -553,26 +562,38 @@ class AppController(context: Context) {
         connectSpace(spaceEpoch, initial = true)
     }
 
+    private fun ticketExecutor(): ThreadPoolExecutor =
+        ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue<Runnable>())
+
+    private fun <T> submitRealtimeTicket(
+        lane: ThreadPoolExecutor,
+        isCurrent: () -> Boolean,
+        request: () -> T,
+        complete: (Result<T>) -> Unit,
+    ): Future<*> = lane.submit {
+        if (!isCurrent()) return@submit
+        val result = runCatching(request)
+        if (!isCurrent()) return@submit
+        // Token refresh/rotation remains serialized with login/logout and the
+        // existing authenticated REST path; ticket workers never save tokens.
+        if ((result.exceptionOrNull() as? PubChatApi.ApiFailure)?.code == 401) {
+            executor.execute {
+                if (isCurrent()) complete(runCatching { authenticated(request) })
+            }
+        } else complete(result)
+    }
+
     private fun connectSpace(epoch: Long, initial: Boolean) {
         val target = spaceSubscription ?: return
-        if (epoch != spaceEpoch || spaceConnecting) return
+        if (epoch != spaceEpoch || spaceConnecting || realtime != null) return
         spaceConnecting = true
         spaceStatus = if (initial && spaceRetries == 0) "connecting" else "reconnecting"
         target.onConnection(spaceStatus)
-        executor.execute {
-            runCatching {
-                val space = if (initial) {
-                    var result = authenticated { api.space(target.uid) }
-                    if (!result.isActiveMember && result.joinPolicy == "open") {
-                        result = authenticated { api.joinSpace(target.uid) }
-                    }
-                    if (!result.isActiveMember) throw IllegalStateException("Сначала нужно вступить в пространство")
-                    result
-                } else null
-                space to authenticated { api.realtimeTicket(target.uid) }
-            }.onSuccess { (space, ticket) ->
+        val complete: (Result<Pair<PubChatApi.SpaceSummary?, PubChatApi.RealtimeTicket>>) -> Unit = { result ->
+            result.onSuccess { (space, ticket) ->
                 main.post {
                     if (epoch != spaceEpoch || spaceSubscription !== target) return@post
+                    spaceRequestTask = null
                     spaceConnecting = false
                     if (space != null) {
                         spaceInitialized = true
@@ -610,6 +631,7 @@ class AppController(context: Context) {
                 }
             }.onFailure { error -> main.post {
                 if (epoch != spaceEpoch || spaceSubscription !== target) return@post
+                spaceRequestTask = null
                 spaceConnecting = false
                 val status = (error as? PubChatApi.ApiFailure)?.code
                 if (RealtimeRetryPolicy.terminalHttpStatus(status)) {
@@ -621,6 +643,24 @@ class AppController(context: Context) {
                 }
             } }
         }
+        // Admission can mutate membership and stays on the serialized REST
+        // executor. Once admitted, reconnect needs only a fresh ticket.
+        spaceRequestTask = if (initial) executor.submit {
+            if (epoch != spaceEpoch) return@submit
+            complete(runCatching {
+                var space = authenticated { api.space(target.uid) }
+                if (!space.isActiveMember && space.joinPolicy == "open") {
+                    if (epoch != spaceEpoch) throw java.util.concurrent.CancellationException()
+                    space = authenticated { api.joinSpace(target.uid) }
+                }
+                if (!space.isActiveMember) throw IllegalStateException("Сначала нужно вступить в пространство")
+                if (epoch != spaceEpoch) throw java.util.concurrent.CancellationException()
+                space to authenticated { api.realtimeTicket(target.uid) }
+            })
+        } else submitRealtimeTicket(
+            spaceTicketExecutor, { epoch == spaceEpoch },
+            { api.realtimeTicket(target.uid) },
+        ) { result -> complete(result.map { null to it }) }
     }
 
     fun connectMessenger(
@@ -647,14 +687,16 @@ class AppController(context: Context) {
 
     private fun connectMessengerSocket(epoch: Long) {
         val target = messengerSubscription ?: return
-        if (epoch != messengerEpoch || messengerConnecting) return
+        if (epoch != messengerEpoch || messengerConnecting || messengerRealtime != null) return
         messengerConnecting = true
         messengerStatus = if (messengerRetries == 0) "connecting" else "reconnecting"
         target.onConnection(messengerStatus)
-        executor.execute {
-            runCatching { authenticated { api.messengerRealtimeTicket() } }
-                .onSuccess { ticket -> main.post {
+        messengerRequestTask = submitRealtimeTicket(
+            messengerTicketExecutor, { epoch == messengerEpoch }, { api.messengerRealtimeTicket() },
+        ) { result ->
+            result.onSuccess { ticket -> main.post {
                     if (epoch != messengerEpoch || messengerSubscription !== target) return@post
+                    messengerRequestTask = null
                     messengerConnecting = false
                     messengerRealtime?.close()
                     lateinit var client: MessengerRealtimeClient
@@ -724,6 +766,7 @@ class AppController(context: Context) {
                 } }
                 .onFailure { error -> main.post {
                     if (epoch != messengerEpoch || messengerSubscription !== target) return@post
+                    messengerRequestTask = null
                     messengerConnecting = false
                     val status = (error as? PubChatApi.ApiFailure)?.code
                     if (RealtimeRetryPolicy.terminalHttpStatus(status)) {
@@ -1661,6 +1704,9 @@ class AppController(context: Context) {
 
     fun closeSpace() {
         ++spaceEpoch
+        spaceRequestTask?.cancel(false)
+        spaceRequestTask = null
+        spaceTicketExecutor.purge()
         spaceSubscription = null
         spaceConnecting = false
         spaceInitialized = false
@@ -1672,6 +1718,9 @@ class AppController(context: Context) {
 
     fun closeMessenger() {
         ++messengerEpoch
+        messengerRequestTask?.cancel(false)
+        messengerRequestTask = null
+        messengerTicketExecutor.purge()
         messengerSubscription = null
         messengerConnecting = false
         messengerStatus = "idle"
@@ -1697,6 +1746,8 @@ class AppController(context: Context) {
         closeMessenger()
         disconnectCalls()
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
+        spaceTicketExecutor.shutdownNow()
+        messengerTicketExecutor.shutdownNow()
         executor.shutdownNow()
     }
 
