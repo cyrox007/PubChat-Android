@@ -39,7 +39,7 @@ import ru.pubchat.app.core.realtime.RealtimeRetryPolicy
 import ru.pubchat.app.core.session.SessionStore
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -563,7 +563,7 @@ class AppController(context: Context) {
     }
 
     private fun ticketExecutor(): ThreadPoolExecutor =
-        ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue<Runnable>())
+        ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1))
 
     private fun <T> submitRealtimeTicket(
         lane: ThreadPoolExecutor,
@@ -598,6 +598,7 @@ class AppController(context: Context) {
                     if (space != null) {
                         spaceInitialized = true
                         target.onReady(space)
+                        if (epoch != spaceEpoch || spaceSubscription !== target) return@post
                     }
                     realtime?.close()
                     lateinit var client: SpaceRealtimeClient
