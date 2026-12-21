@@ -757,7 +757,10 @@ class PubChatApi(
     private fun realtimeTicket(target: String, spaceUid: String?): RealtimeTicket {
         val body = JSONObject().put("target", target)
         spaceUid?.let { body.put("room_uid", it) }
-        val json = JSONObject(request("POST", "/realtime/v2/tickets", body = body).body)
+        val json = JSONObject(request(
+            "POST", "/realtime/v2/tickets", body = body,
+            connectTimeoutMillis = 5_000, readTimeoutMillis = 8_000,
+        ).body)
         return RealtimeTicket(
             ticket = json.getString("ticket"),
             websocketPath = json.getString("websocket_path"),
@@ -878,12 +881,12 @@ class PubChatApi(
 
     private data class HttpResult(val body: String, val refreshCookie: String?)
 
-    private fun csrfProof(): String {
+    private fun csrfProof(connectTimeoutMillis: Int = 15_000, readTimeoutMillis: Int = 20_000): String {
         val base = BuildConfig.API_BASE_URL.trimEnd('/')
         val connection = (URL("$base/csrf/get").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 15_000
-            readTimeout = 20_000
+            connectTimeout = connectTimeoutMillis
+            readTimeout = readTimeoutMillis
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Cache-Control", "no-store")
             setRequestProperty("X-PubChat-Device-ID", deviceUid())
@@ -905,13 +908,17 @@ class PubChatApi(
         }
     }
 
-    private fun request(method: String, path: String, body: JSONObject? = null, includeAccessToken: Boolean = true, includeRefreshCookie: Boolean = true): HttpResult {
+    private fun request(
+        method: String, path: String, body: JSONObject? = null,
+        includeAccessToken: Boolean = true, includeRefreshCookie: Boolean = true,
+        connectTimeoutMillis: Int = 15_000, readTimeoutMillis: Int = 20_000,
+    ): HttpResult {
         val base = BuildConfig.API_BASE_URL.trimEnd('/')
-        val csrf = if (method.uppercase() !in setOf("GET", "HEAD", "OPTIONS")) csrfProof() else null
+        val csrf = if (method.uppercase() !in setOf("GET", "HEAD", "OPTIONS")) csrfProof(connectTimeoutMillis, readTimeoutMillis) else null
         val connection = (URL("$base$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = 15_000
-            readTimeout = 20_000
+            connectTimeout = connectTimeoutMillis
+            readTimeout = readTimeoutMillis
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("X-PubChat-Device-ID", deviceUid())
@@ -923,12 +930,10 @@ class PubChatApi(
             }
             if (cookies.isNotEmpty()) setRequestProperty("Cookie", cookies.joinToString("; "))
             csrf?.let { setRequestProperty("X-CSRF-Token", it) }
-            if (body != null) {
-                doOutput = true
-                outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(body.toString()) }
-            }
+            if (body != null) doOutput = true
         }
         return try {
+            if (body != null) connection.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(body.toString()) }
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()

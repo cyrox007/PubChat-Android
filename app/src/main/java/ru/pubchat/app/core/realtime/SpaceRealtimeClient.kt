@@ -11,7 +11,6 @@ import ru.pubchat.app.BuildConfig
 import ru.pubchat.app.core.network.PubChatApi
 import ru.pubchat.app.core.network.HttpClientCleanup
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 class SpaceRealtimeClient(
@@ -22,59 +21,62 @@ class SpaceRealtimeClient(
         .pingInterval(25, TimeUnit.SECONDS)
         .build()
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
-    private var heartbeatTask: ScheduledFuture<*>? = null
-    @Volatile private var socket: WebSocket? = null
+    private val lifecycle = RealtimeSocketLifecycle<WebSocket>(
+        scheduler, onState, { it.cancel() }, { socket, code, reason -> socket.close(code, reason) },
+    )
 
     fun connect(ticket: PubChatApi.RealtimeTicket, resumeToken: String? = null) {
-        closeSocket()
-        onState("connecting")
         val base = BuildConfig.API_BASE_URL.trimEnd('/')
             .replaceFirst("https://", "wss://")
             .replaceFirst("http://", "ws://")
         val request = Request.Builder().url("$base${ticket.websocketPath}").build()
-        socket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                onState("authenticating")
-                webSocket.send(
-                    JSONObject()
-                        .put("type", "auth")
-                        .put("ticket", ticket.ticket)
-                        .put("resume_token", resumeToken ?: JSONObject.NULL)
-                        .toString()
-                )
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                val frame = runCatching { JSONObject(text) }.getOrNull() ?: return
-                if (socket !== webSocket) return
-                if (frame.optString("type") == "realtime_ready") {
-                    onState("connected")
-                    startHeartbeat(webSocket, frame.optInt("heartbeat_seconds", ticket.heartbeatSeconds))
+        lifecycle.connect {
+            client.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    lifecycle.opened(webSocket) {
+                        webSocket.send(
+                            JSONObject().put("type", "auth").put("ticket", ticket.ticket)
+                                .put("resume_token", resumeToken ?: JSONObject.NULL).toString()
+                        )
+                    }
                 }
-                if (frame.optString("type") == "ping") webSocket.send(JSONObject().put("type", "pong").toString())
-                onFrame(frame)
-            }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (socket !== webSocket) return
-                stopHeartbeat()
-                socket = null
-                onState(if (RealtimeRetryPolicy.terminalCloseCode(code)) "restricted" else "disconnected")
-            }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val frame = runCatching { JSONObject(text) }.getOrNull() ?: return
+                    lifecycle.receive(
+                        webSocket,
+                        frame.optString("type") == "realtime_ready",
+                        frame.optInt("heartbeat_seconds", ticket.heartbeatSeconds),
+                        { webSocket.send(JSONObject().put("type", "heartbeat").toString()) },
+                    ) {
+                        if (frame.optString("type") == "ping") {
+                            if (!webSocket.send(JSONObject().put("type", "pong").toString())) {
+                                lifecycle.fail(webSocket, null)
+                                return@receive
+                            }
+                        }
+                        onFrame(frame)
+                    }
+                }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (socket !== webSocket) return
-                stopHeartbeat()
-                socket = null
-                onState(if (RealtimeRetryPolicy.terminalHttpStatus(response?.code)) "restricted" else "disconnected")
-            }
-        })
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    lifecycle.closing(webSocket, code, reason)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    lifecycle.closed(webSocket, code, reason)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    lifecycle.fail(webSocket, response?.code)
+                }
+            })
+        }
     }
 
     fun sendMessage(content: String, accountUid: String, displayName: String, replyToUid: String? = null, frontId: String = java.util.UUID.randomUUID().toString()): Boolean {
-        val active = socket ?: return false
         val payload = roomTextFrame(content, accountUid, displayName, replyToUid, frontId)
-        return active.send(payload.toString())
+        return lifecycle.send { it.send(payload.toString()) }
     }
 
     fun sendAttachment(
@@ -100,37 +102,16 @@ class SpaceRealtimeClient(
             .put("content_type", kind)
             .put("media_metadata", JSONObject().put("files", JSONArray().put(file)))
             .put("sender", JSONObject().put("uid", accountUid).put("name", displayName))
-        return socket?.send(frame.toString()) == true
+        return lifecycle.send { it.send(frame.toString()) }
     }
 
     fun close() {
-        closeSocket()
+        lifecycle.close()
         scheduler.shutdownNow()
         HttpClientCleanup.release(client)
     }
-
-    private fun startHeartbeat(webSocket: WebSocket, seconds: Int) {
-        stopHeartbeat()
-        val period = seconds.coerceAtLeast(10).toLong()
-        heartbeatTask = scheduler.scheduleAtFixedRate({
-            if (socket === webSocket) {
-                webSocket.send(JSONObject().put("type", "heartbeat").toString())
-            }
-        }, period, period, TimeUnit.SECONDS)
-    }
-
-    private fun stopHeartbeat() {
-        heartbeatTask?.cancel(false)
-        heartbeatTask = null
-    }
-
-    private fun closeSocket() {
-        stopHeartbeat()
-        val old = socket
-        socket = null
-        old?.close(1000, "Client disconnect")
-    }
 }
+
 internal fun roomTextFrame(content: String, accountUid: String, displayName: String, replyToUid: String?, frontId: String = java.util.UUID.randomUUID().toString()): JSONObject = JSONObject()
     .put("frontId", frontId)
     .put("content", content.trim())
