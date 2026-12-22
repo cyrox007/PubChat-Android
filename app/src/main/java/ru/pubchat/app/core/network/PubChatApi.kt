@@ -165,12 +165,19 @@ class PubChatApi(
         val heartbeatSeconds: Int,
     )
 
-    data class ApiFailure(val code: Int, override val message: String) : Exception(message)
+    data class ApiFailure(val code: Int, override val message: String, val retryAfterMillis: Long? = null) : Exception(message)
 
     fun login(identifier: String, password: String): Identity {
         val body = JSONObject().put("identifier", identifier.trim()).put("password", password)
         val response = request("POST", "/identity/v2/login", body = body, includeAccessToken = false, includeRefreshCookie = false)
         return parseIdentity(JSONObject(response.body), response.refreshCookie)
+    }
+
+    fun registrationPolicy(): ru.pubchat.app.core.auth.RegistrationPolicy? {
+        val root = JSONObject(request("GET", "/service/version", includeAccessToken = false, includeRefreshCookie = false).body)
+        val policy = root.optJSONObject("registration_policy") ?: return null
+        val bytes = if (policy.isNull("max_utf8_bytes")) null else policy.optInt("max_utf8_bytes", -1)
+        return ru.pubchat.app.core.auth.AuthFormRules.policy(policy.optInt("max_characters",-1), bytes, policy.has("max_utf8_bytes"))
     }
 
     fun handleAvailable(handle: String): Boolean {
@@ -945,7 +952,7 @@ class PubChatApi(
                         else -> raw?.toString().orEmpty()
                     }
                 }.getOrDefault("")
-                throw ApiFailure(code, detail.ifBlank { "HTTP $code" })
+                throw ApiFailure(code, detail.ifBlank { "HTTP $code" }, if(code==429 || code==503) ru.pubchat.app.core.auth.AuthFormRules.retryAfterMillis(connection.getHeaderField("Retry-After")) else null)
             }
             val cookies = connection.headerFields.entries.firstOrNull { (name, _) -> name?.equals("Set-Cookie", true) == true }?.value
             HttpResult(text, extractRefreshCookie(cookies))

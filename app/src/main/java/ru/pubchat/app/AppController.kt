@@ -45,7 +45,7 @@ import java.util.concurrent.TimeUnit
 
 sealed interface AppState {
     data object Booting : AppState
-    data class SignedOut(val error: String? = null) : AppState
+    data class SignedOut(val error: String? = null, val retryUntilElapsed: Long = 0, val compatibilityRejected: Boolean = false, val failureToken: Long = 0) : AppState
     data class SignedIn(
         val accountUid: String,
         val displayName: String,
@@ -246,9 +246,24 @@ class AppController(context: Context) {
             }.onSuccess { (identity, spaces) -> main.post { onState(identity.toSignedIn(spaces)) } }
                 .onFailure { error ->
                     session.clearSession()
-                    main.post { onState(AppState.SignedOut(humanMessage(error))) }
+                    main.post { onState(authFailure(error)) }
                 }
         }
+    }
+
+    fun loadRegistrationPolicy(callback: (ru.pubchat.app.core.auth.RegistrationPolicy?) -> Unit) {
+        executor.execute {
+            val result = runCatching { api.registrationPolicy() }.getOrNull()
+            main.post { callback(result) }
+        }
+    }
+
+    private fun authFailure(error: Throwable): AppState.SignedOut {
+        val failure = error as? PubChatApi.ApiFailure
+        val duration = if (failure?.code == 429 || failure?.code == 503) failure?.retryAfterMillis ?: 2000L else 0L
+        val now = android.os.SystemClock.elapsedRealtime()
+        return AppState.SignedOut(humanMessage(error), if(duration>0) now+duration.coerceAtMost(Long.MAX_VALUE-now) else 0,
+            failure?.message=="password_policy_temporarily_unavailable", System.nanoTime())
     }
 
     fun checkHandleAvailability(handle: String, callback: (Boolean?, String?) -> Unit) {
@@ -260,7 +275,7 @@ class AppController(context: Context) {
     }
 
     fun register(handle: String, displayName: String, email: String, password: String, socialIntent: String, onState: (AppState) -> Unit) {
-        if (handle.length < 3 || password.length < 8) {
+        if (handle.length < 3 || ru.pubchat.app.core.auth.AuthFormRules.passwordCharacters(password) < 8) {
             onState(AppState.SignedOut("@handle — от 3 символов, пароль — от 8"))
             return
         }
@@ -272,7 +287,7 @@ class AppController(context: Context) {
             }.onSuccess { (identity, spaces) -> main.post { onState(identity.toSignedIn(spaces)) } }
                 .onFailure { error ->
                     session.clearSession()
-                    main.post { onState(AppState.SignedOut(humanMessage(error))) }
+                    main.post { onState(authFailure(error)) }
                 }
         }
     }
@@ -1829,7 +1844,8 @@ class AppController(context: Context) {
             403 -> "Сервер отказал в доступе (HTTP 403). Проверьте статус аккаунта через веб-версию PubChat; если там вход работает — сообщите об ошибке Android-клиента."
             404 -> "Объект больше недоступен"
             409 -> "Действие конфликтует с текущим состоянием"
-            422 -> "Проверьте заполненные данные"
+            422 -> if (error.message == "password_policy_temporarily_unavailable") "Во время обновления сервера: до 72 байт UTF-8 (кириллица и emoji занимают несколько байтов), без нулевого символа. Сократите пароль или обновите требования." else "Проверьте заполненные данные"
+            429, 503 -> "Сервер временно занят. Повторите вручную после ожидания."
             else -> "Сервер PubChat ответил с ошибкой ${error.code}"
         }
         else -> error.message?.takeIf { it.isNotBlank() } ?: "Не удалось связаться с PubChat"

@@ -47,4 +47,21 @@ class AuthFormRulesTest {
         assertTrue(AuthFormRules.passwordStrength("StrongPassword12!") >
             AuthFormRules.passwordStrength("password"))
     }
+
+    @Test
+    fun stagedPasswordPolicyAndRetryAfter() {
+        val compat = AuthFormRules.policy(128,72,true)!!
+        val active = AuthFormRules.policy(128,null,true)!!
+        assertNull(AuthFormRules.policy(128,null,false))
+        assertTrue(AuthFormRules.violatesPolicy("я".repeat(37),compat))
+        assertTrue(AuthFormRules.violatesPolicy("😀".repeat(19),compat))
+        assertFalse(AuthFormRules.violatesPolicy("я".repeat(37),active))
+        assertFalse(AuthFormRules.violatesPolicy("😀".repeat(128),null))
+        assertTrue(AuthFormRules.canRegister("alex","Alex","😀".repeat(128)))
+        assertFalse(AuthFormRules.canRegister("alex","Alex","😀".repeat(129)))
+        assertEquals(512,AuthFormRules.passwordBytes("😀".repeat(128)))
+        assertEquals(2000L,AuthFormRules.retryAfterMillis("2",0))
+        assertEquals(2000L,AuthFormRules.retryAfterMillis(null,0))
+        assertEquals(5000L,AuthFormRules.retryAfterMillis("Thu, 01 Jan 1970 00:00:05 GMT",0))
+    }
 }

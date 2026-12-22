@@ -141,6 +141,9 @@ fun PubChatApp(controller: AppController, deepLink: PubChatDeepLink? = null, onD
         is AppState.SignedOut -> AuthScreen(
             controller = controller,
             error = current.error,
+            retryUntilElapsed = current.retryUntilElapsed,
+            compatibilityRejected = current.compatibilityRejected,
+            failureToken = current.failureToken,
             onLogin = { identifier, password, done -> controller.login(identifier, password) { state = it; done() } },
             onRegister = { handle, name, email, password, intent, done -> controller.register(handle, name, email, password, intent) { state = it; done() } },
         )
@@ -180,6 +183,9 @@ private fun LoadingScreen() {
 private fun AuthScreen(
     controller: AppController,
     error: String?,
+    retryUntilElapsed: Long,
+    compatibilityRejected: Boolean,
+    failureToken: Long,
     onLogin: (String, String, () -> Unit) -> Unit,
     onRegister: (String, String, String, String, String, () -> Unit) -> Unit,
 ) {
@@ -192,6 +198,22 @@ private fun AuthScreen(
     var confirmation by remember { mutableStateOf("") }
     var intent by remember { mutableStateOf("open") }
     var submitting by remember { mutableStateOf(false) }
+    var registrationPolicy by remember { mutableStateOf<ru.pubchat.app.core.auth.RegistrationPolicy?>(null) }
+    var retrySeconds by remember { mutableStateOf(0L) }
+    LaunchedEffect(registration) {
+        if (registration) controller.loadRegistrationPolicy { registrationPolicy = it }
+    }
+    LaunchedEffect(failureToken) {
+        if (compatibilityRejected) registrationPolicy = ru.pubchat.app.core.auth.RegistrationPolicy(72)
+    }
+    LaunchedEffect(retryUntilElapsed) {
+        do {
+            val remaining = (retryUntilElapsed-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
+            retrySeconds = remaining/1000 + if (remaining%1000>0) 1 else 0
+            if (retrySeconds>0) kotlinx.coroutines.delay(250)
+        } while (retrySeconds>0)
+    }
+    val violatesPolicy = AuthFormRules.violatesPolicy(password,registrationPolicy)
     var handleAvailability by remember { mutableStateOf<Boolean?>(null) }
     var handleChecking by remember { mutableStateOf(false) }
     var handleCheckError by remember { mutableStateOf(false) }
@@ -211,8 +233,8 @@ private fun AuthScreen(
             }
         }
     }
-    val canSubmit = !submitting && if (registration) {
-        AuthFormRules.canRegisterConfirmed(handle, name, password, confirmation) && AuthFormRules.validOptionalEmail(email) && handleAvailability != false && !handleChecking
+    val canSubmit = !submitting && retrySeconds == 0L && if (registration) {
+        AuthFormRules.canRegisterConfirmed(handle, name, password, confirmation) && AuthFormRules.validOptionalEmail(email) && !violatesPolicy && handleAvailability != false && !handleChecking
     } else {
         AuthFormRules.canLogin(identifier, password)
     }
@@ -319,7 +341,7 @@ private fun AuthScreen(
                     )
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
-                        password, { password = it.take(128) }, Modifier.fillMaxWidth(),
+                        password, { password = it }, Modifier.fillMaxWidth(),
                         label = { Text("Пароль") },
                         visualTransformation = PasswordVisualTransformation(), singleLine = true,
                         enabled = !submitting,
@@ -361,13 +383,20 @@ private fun AuthScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
-                        password, { password = it.take(128) }, Modifier.fillMaxWidth(),
+                        password, { password = it }, Modifier.fillMaxWidth(),
                         label = { Text("Пароль") },
-                        supportingText = { Text("От 8 до 128 символов") },
+                        supportingText = { Text(when {
+                            registrationPolicy?.maxUtf8Bytes == 72 -> "До 72 байт UTF-8, без нулевого символа. Сейчас ${AuthFormRules.passwordBytes(password)} байт; кириллица и emoji занимают несколько байтов."
+                            registrationPolicy != null -> "От 8 до 128 символов"
+                            else -> "От 8 до 128 символов. Требование сервера пока не подтверждено."
+                        }) },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true, enabled = !submitting,
-                        isError = password.isNotEmpty() && password.length < 8,
+                        isError = violatesPolicy || (password.isNotEmpty() && AuthFormRules.passwordCharacters(password) !in 8..128),
                     )
+                    if (violatesPolicy) {
+                        TextButton(onClick = { controller.loadRegistrationPolicy { registrationPolicy = it } }) { Text("Обновить требования сервера") }
+                    }
                     if (password.isNotEmpty()) {
                         val strength = AuthFormRules.passwordStrength(password)
                         androidx.compose.material3.LinearProgressIndicator(
@@ -386,7 +415,7 @@ private fun AuthScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
-                        confirmation, { confirmation = it.take(128) }, Modifier.fillMaxWidth(),
+                        confirmation, { confirmation = it }, Modifier.fillMaxWidth(),
                         label = { Text("Повтор пароля") },
                         supportingText = {
                             if (confirmation.isNotEmpty()) Text(
@@ -449,7 +478,7 @@ private fun AuthScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(if (submitting) "Подключаем…" else if (registration) "Создать аккаунт" else "Войти")
+                    Text(if (submitting) "Подключаем…" else if (retrySeconds > 0) "Повторить через $retrySeconds с" else if (registration) "Создать аккаунт" else "Войти")
                 }
             }
         }
