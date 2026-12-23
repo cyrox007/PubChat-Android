@@ -18,6 +18,7 @@ class PubChatApi(
     private val deviceUid: () -> String,
     private val accessToken: () -> String?,
     private val refreshCookie: () -> String?,
+    private val baseUrl: String = BuildConfig.API_BASE_URL,
 ) {
     data class Identity(
         val accountUid: String,
@@ -165,12 +166,22 @@ class PubChatApi(
         val heartbeatSeconds: Int,
     )
 
-    data class ApiFailure(val code: Int, override val message: String) : Exception(message)
+    data class ApiFailure(val code: Int, override val message: String, val retryAfterMillis: Long? = null) : Exception(message)
 
     fun login(identifier: String, password: String): Identity {
         val body = JSONObject().put("identifier", identifier.trim()).put("password", password)
         val response = request("POST", "/identity/v2/login", body = body, includeAccessToken = false, includeRefreshCookie = false)
         return parseIdentity(JSONObject(response.body), response.refreshCookie)
+    }
+
+    fun registrationPolicy(): ru.pubchat.app.core.auth.RegistrationPolicy? {
+        val root = JSONObject(request("GET", "/service/version", includeAccessToken = false, includeRefreshCookie = false).body)
+        val policy = root.optJSONObject("registration_policy") ?: return null
+        val characters = (policy.opt("max_characters") as? Number)?.toDouble()?.takeIf { it==128.0 }?.toInt()
+        val bytes = if (policy.isNull("max_utf8_bytes")) null else {
+            (policy.opt("max_utf8_bytes") as? Number)?.toDouble()?.takeIf { it==72.0 }?.toInt() ?: -1
+        }
+        return ru.pubchat.app.core.auth.AuthFormRules.policy(characters, bytes, policy.has("max_utf8_bytes"))
     }
 
     fun handleAvailable(handle: String): Boolean {
@@ -882,7 +893,7 @@ class PubChatApi(
     private data class HttpResult(val body: String, val refreshCookie: String?)
 
     private fun csrfProof(connectTimeoutMillis: Int = 15_000, readTimeoutMillis: Int = 20_000): String {
-        val base = BuildConfig.API_BASE_URL.trimEnd('/')
+        val base = baseUrl.trimEnd('/')
         val connection = (URL("$base/csrf/get").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = connectTimeoutMillis
@@ -893,7 +904,8 @@ class PubChatApi(
         }
         return try {
             val code = connection.responseCode
-            if (code !in 200..299) throw ApiFailure(code, "Не удалось получить защитный токен")
+            if (code !in 200..299) throw ApiFailure(code, "Не удалось получить защитный токен",
+                if (code==429 || code==503) ru.pubchat.app.core.auth.AuthFormRules.retryAfterMillis(connection.getHeaderField("Retry-After")) else null)
             val token = JSONObject(connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
                 .getString("csrf_token")
             val cookies = connection.headerFields.entries
@@ -913,7 +925,7 @@ class PubChatApi(
         includeAccessToken: Boolean = true, includeRefreshCookie: Boolean = true,
         connectTimeoutMillis: Int = 15_000, readTimeoutMillis: Int = 20_000,
     ): HttpResult {
-        val base = BuildConfig.API_BASE_URL.trimEnd('/')
+        val base = baseUrl.trimEnd('/')
         val csrf = if (method.uppercase() !in setOf("GET", "HEAD", "OPTIONS")) csrfProof(connectTimeoutMillis, readTimeoutMillis) else null
         val connection = (URL("$base$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -945,7 +957,7 @@ class PubChatApi(
                         else -> raw?.toString().orEmpty()
                     }
                 }.getOrDefault("")
-                throw ApiFailure(code, detail.ifBlank { "HTTP $code" })
+                throw ApiFailure(code, detail.ifBlank { "HTTP $code" }, if(code==429 || code==503) ru.pubchat.app.core.auth.AuthFormRules.retryAfterMillis(connection.getHeaderField("Retry-After")) else null)
             }
             val cookies = connection.headerFields.entries.firstOrNull { (name, _) -> name?.equals("Set-Cookie", true) == true }?.value
             HttpResult(text, extractRefreshCookie(cookies))

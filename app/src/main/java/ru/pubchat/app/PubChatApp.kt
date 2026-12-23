@@ -132,19 +132,17 @@ enum class AppSection { SPACES, PEOPLE, FRIENDSHIPS, MESSENGER, PROFILE, PERSON,
 
 @Composable
 fun PubChatApp(controller: AppController, deepLink: PubChatDeepLink? = null, onDeepLinkConsumed: () -> Unit = {}, incomingAction: IncomingCallAction? = null, onCallActionConsumed: () -> Unit = {}) {
-    var state by remember { mutableStateOf<AppState>(AppState.Booting) }
-    LaunchedEffect(controller) { controller.bootstrap { state = it } }
-    DisposableEffect(controller) { onDispose { controller.close() } }
+    LaunchedEffect(controller) { controller.startBootstrap() }
 
-    when (val current = state) {
+    when (val current = controller.uiState) {
         AppState.Booting -> LoadingScreen()
         is AppState.SignedOut -> AuthScreen(
             controller = controller,
             error = current.error,
-            onLogin = { identifier, password, done -> controller.login(identifier, password) { state = it; done() } },
-            onRegister = { handle, name, email, password, intent, done -> controller.register(handle, name, email, password, intent) { state = it; done() } },
+            onLogin = { identifier, password -> controller.login(identifier, password, controller::updateUiState) },
+            onRegister = { handle, name, email, password, intent -> controller.register(handle, name, email, password, intent, controller::updateUiState) },
         )
-        is AppState.SignedIn -> AuthenticatedShell(current, controller, deepLink, onDeepLinkConsumed, incomingAction, onCallActionConsumed) { state = it }
+        is AppState.SignedIn -> AuthenticatedShell(current, controller, deepLink, onDeepLinkConsumed, incomingAction, onCallActionConsumed, controller::updateUiState)
     }
 }
 
@@ -180,18 +178,35 @@ private fun LoadingScreen() {
 private fun AuthScreen(
     controller: AppController,
     error: String?,
-    onLogin: (String, String, () -> Unit) -> Unit,
-    onRegister: (String, String, String, String, String, () -> Unit) -> Unit,
+    onLogin: (String, String) -> Unit,
+    onRegister: (String, String, String, String, String) -> Unit,
 ) {
-    var registration by remember { mutableStateOf(false) }
-    var identifier by remember { mutableStateOf("") }
-    var handle by remember { mutableStateOf("") }
-    var name by remember { mutableStateOf("") }
-    var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var confirmation by remember { mutableStateOf("") }
-    var intent by remember { mutableStateOf("open") }
-    var submitting by remember { mutableStateOf(false) }
+    val form=controller.authForm
+    val registration by form::registration
+    var identifier by form::identifier
+    var handle by form::handle
+    var name by form::name
+    var email by form::email
+    var password by form::password
+    var confirmation by form::confirmation
+    var intent by form::intent
+    val submitting by form::submitting
+    val registrationPolicy by form::registrationPolicy
+    var retrySeconds by remember { mutableStateOf(form.remainingSeconds()) }
+    fun refreshPolicy() {
+        val generation=form.beginPolicyRequest() ?: return
+        controller.loadRegistrationPolicy { form.completePolicyRequest(generation,it) }
+    }
+    LaunchedEffect(registration) {
+        if (registration) refreshPolicy()
+    }
+    LaunchedEffect(form.retryUntilElapsed) {
+        do {
+            retrySeconds=form.remainingSeconds()
+            if(retrySeconds>0) kotlinx.coroutines.delay(250)
+        } while(retrySeconds>0)
+    }
+    val violatesPolicy = AuthFormRules.violatesPolicy(password,registrationPolicy)
     var handleAvailability by remember { mutableStateOf<Boolean?>(null) }
     var handleChecking by remember { mutableStateOf(false) }
     var handleCheckError by remember { mutableStateOf(false) }
@@ -211,34 +226,21 @@ private fun AuthScreen(
             }
         }
     }
-    val canSubmit = !submitting && if (registration) {
-        AuthFormRules.canRegisterConfirmed(handle, name, password, confirmation) && AuthFormRules.validOptionalEmail(email) && handleAvailability != false && !handleChecking
-    } else {
-        AuthFormRules.canLogin(identifier, password)
-    }
+    val canSubmit = retrySeconds == 0L && form.canSubmit(handleAvailability,handleChecking)
     val registrationHint = if (registration) {
         AuthFormRules.registrationHint(handle, name, password)
     } else null
 
     fun selectMode(nextRegistration: Boolean) {
-        if (submitting || registration == nextRegistration) return
-        registration = nextRegistration
-        // Never keep a password entered in one auth flow when switching modes.
-        password = ""
-        confirmation = ""
+        form.selectMode(nextRegistration)
     }
 
     fun submit() {
-        if (!canSubmit) return
-        submitting = true
+        if (!form.beginSubmission(handleAvailability,handleChecking)) return
         if (registration) {
-            onRegister(handle.trim(), name.trim(), email.trim(), password, intent) {
-                submitting = false
-            }
+            onRegister(handle.trim(), name.trim(), email.trim(), password, intent)
         } else {
-            onLogin(identifier.trim(), password) {
-                submitting = false
-            }
+            onLogin(identifier.trim(), password)
         }
     }
 
@@ -319,7 +321,7 @@ private fun AuthScreen(
                     )
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
-                        password, { password = it.take(128) }, Modifier.fillMaxWidth(),
+                        password, { password = it }, Modifier.fillMaxWidth(),
                         label = { Text("Пароль") },
                         visualTransformation = PasswordVisualTransformation(), singleLine = true,
                         enabled = !submitting,
@@ -361,13 +363,20 @@ private fun AuthScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
-                        password, { password = it.take(128) }, Modifier.fillMaxWidth(),
+                        password, { password = it }, Modifier.fillMaxWidth(),
                         label = { Text("Пароль") },
-                        supportingText = { Text("От 8 до 128 символов") },
+                        supportingText = { Text(when {
+                            registrationPolicy?.maxUtf8Bytes == 72 -> "До 72 байт UTF-8, без нулевого символа. Сейчас ${AuthFormRules.passwordBytes(password)} байт; кириллица и emoji занимают несколько байтов."
+                            registrationPolicy != null -> "От 8 до 128 символов"
+                            else -> "От 8 до 128 символов. Требование сервера пока не подтверждено."
+                        }) },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true, enabled = !submitting,
-                        isError = password.isNotEmpty() && password.length < 8,
+                        isError = violatesPolicy || (password.isNotEmpty() && AuthFormRules.passwordCharacters(password) !in 8..128),
                     )
+                    if (violatesPolicy) {
+                        TextButton(onClick = { refreshPolicy() }) { Text("Обновить требования сервера") }
+                    }
                     if (password.isNotEmpty()) {
                         val strength = AuthFormRules.passwordStrength(password)
                         androidx.compose.material3.LinearProgressIndicator(
@@ -386,7 +395,7 @@ private fun AuthScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
-                        confirmation, { confirmation = it.take(128) }, Modifier.fillMaxWidth(),
+                        confirmation, { confirmation = it }, Modifier.fillMaxWidth(),
                         label = { Text("Повтор пароля") },
                         supportingText = {
                             if (confirmation.isNotEmpty()) Text(
@@ -449,7 +458,7 @@ private fun AuthScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(if (submitting) "Подключаем…" else if (registration) "Создать аккаунт" else "Войти")
+                    Text(if (submitting) "Подключаем…" else if (retrySeconds > 0) "Повторить через $retrySeconds с" else if (registration) "Создать аккаунт" else "Войти")
                 }
             }
         }
