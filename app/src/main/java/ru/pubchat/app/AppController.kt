@@ -13,6 +13,10 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import ru.pubchat.app.core.auth.AuthFormState
 import org.json.JSONObject
 import ru.pubchat.app.core.network.PubChatApi
 import ru.pubchat.app.core.crypto.CryptoDeviceMaterial
@@ -63,6 +67,28 @@ sealed interface AppState {
 
 class AppController(context: Context) {
     private val appContext = context.applicationContext
+    // Kept in memory with this controller across Activity configuration changes.
+    val authForm = AuthFormState(android.os.SystemClock::elapsedRealtime)
+    var uiState by mutableStateOf<AppState>(AppState.Booting)
+        private set
+    private var bootstrapStarted = false
+    @Volatile private var uiClosed = false
+
+    fun startBootstrap() {
+        if (bootstrapStarted || uiClosed) return
+        bootstrapStarted = true
+        bootstrap(::updateUiState)
+    }
+
+    fun updateUiState(state: AppState) {
+        if (uiClosed) return
+        if (state is AppState.SignedOut) {
+            authForm.failSubmission(state.retryUntilElapsed,state.compatibilityRejected)
+        } else if (state is AppState.SignedIn && uiState !is AppState.SignedIn) {
+            authForm.completeSubmission()
+        }
+        uiState = state
+    }
     private val session = SessionStore(appContext)
     private val cryptoDeviceStore = CryptoDeviceStore(appContext)
     private val e2eeSessionStore = E2eeSessionStore(appContext)
@@ -234,19 +260,22 @@ class AppController(context: Context) {
     }
 
     fun login(identifier: String, password: String, onState: (AppState) -> Unit) {
-        if (identifier.isBlank() || password.isBlank()) {
+        if (identifier.isBlank() || password.isEmpty()) {
             onState(AppState.SignedOut("Введите логин и пароль"))
             return
         }
         executor.execute {
             runCatching {
                 val identity = api.login(identifier, password)
+                if (uiClosed) throw java.util.concurrent.CancellationException()
                 saveIdentitySession(identity)
                 identity to api.spaces()
             }.onSuccess { (identity, spaces) -> main.post { onState(identity.toSignedIn(spaces)) } }
                 .onFailure { error ->
-                    session.clearSession()
-                    main.post { onState(authFailure(error)) }
+                    if (!uiClosed) {
+                        session.clearSession()
+                        main.post { if (!uiClosed) onState(authFailure(error)) }
+                    }
                 }
         }
     }
@@ -263,7 +292,7 @@ class AppController(context: Context) {
         val duration = if (failure?.code == 429 || failure?.code == 503) failure?.retryAfterMillis ?: 2000L else 0L
         val now = android.os.SystemClock.elapsedRealtime()
         return AppState.SignedOut(humanMessage(error), if(duration>0) now+duration.coerceAtMost(Long.MAX_VALUE-now) else 0,
-            failure?.message=="password_policy_temporarily_unavailable", System.nanoTime())
+            failure?.code==422 && failure.message=="password_policy_temporarily_unavailable", System.nanoTime())
     }
 
     fun checkHandleAvailability(handle: String, callback: (Boolean?, String?) -> Unit) {
@@ -282,12 +311,15 @@ class AppController(context: Context) {
         executor.execute {
             runCatching {
                 val identity = api.register(handle, displayName, email.ifBlank { null }, password, socialIntent)
+                if (uiClosed) throw java.util.concurrent.CancellationException()
                 saveIdentitySession(identity)
                 identity to api.spaces()
             }.onSuccess { (identity, spaces) -> main.post { onState(identity.toSignedIn(spaces)) } }
                 .onFailure { error ->
-                    session.clearSession()
-                    main.post { onState(authFailure(error)) }
+                    if (!uiClosed) {
+                        session.clearSession()
+                        main.post { if (!uiClosed) onState(authFailure(error)) }
+                    }
                 }
         }
     }
@@ -1758,6 +1790,8 @@ class AppController(context: Context) {
     }
 
     fun close() {
+        uiClosed = true
+        authForm.close()
         closeSpace()
         closeMessenger()
         disconnectCalls()

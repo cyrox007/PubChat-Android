@@ -12,10 +12,24 @@ object AuthFormRules {
         if (maxCharacters == 128 && hasByteField && (maxBytes == null || maxBytes == 72)) RegistrationPolicy(maxBytes) else null
     fun violatesPolicy(password: String, policy: RegistrationPolicy?): Boolean =
         policy?.maxUtf8Bytes == 72 && (passwordBytes(password)>72 || password.contains('\u0000'))
+    private const val MAX_RETRY_MILLIS = 2_147_483_647L
+    private val httpDatePattern = Regex("^[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT$")
+    private val httpDate = java.time.format.DateTimeFormatter.ofPattern(
+        "EEE, dd MMM uuuu HH:mm:ss 'GMT'", java.util.Locale.US
+    ).withResolverStyle(java.time.format.ResolverStyle.STRICT)
     fun retryAfterMillis(header: String?, nowMillis: Long = System.currentTimeMillis()): Long {
-        header?.trim()?.toLongOrNull()?.takeIf { it >= 0 }?.let { return it.coerceAtMost(Long.MAX_VALUE/1000)*1000 }
-        val parsed = runCatching { java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US).parse(header.orEmpty())?.time }.getOrNull()
-        return parsed?.let { (it-nowMillis).coerceAtLeast(0) } ?: 2000L
+        val raw = header?.trim().orEmpty()
+        if (raw.matches(Regex("^[0-9]+$"))) {
+            val seconds = raw.toLongOrNull() ?: return 2000L
+            return if (seconds <= MAX_RETRY_MILLIS / 1000) seconds * 1000 else 2000L
+        }
+        if (!httpDatePattern.matches(raw)) return 2000L
+        val parsed = runCatching {
+            java.time.LocalDateTime.parse(raw,httpDate).toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+        }.getOrNull() ?: return 2000L
+        if(parsed <= nowMillis) return 0L
+        val remaining = runCatching { Math.subtractExact(parsed, nowMillis) }.getOrNull() ?: return 2000L
+        return remaining.takeIf { it <= MAX_RETRY_MILLIS } ?: 2000L
     }
 
     private val handlePattern = Regex("^[A-Za-z0-9_.]{3,32}$")

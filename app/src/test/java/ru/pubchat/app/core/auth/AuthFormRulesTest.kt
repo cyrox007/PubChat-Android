@@ -64,4 +64,35 @@ class AuthFormRulesTest {
         assertEquals(2000L,AuthFormRules.retryAfterMillis(null,0))
         assertEquals(5000L,AuthFormRules.retryAfterMillis("Thu, 01 Jan 1970 00:00:05 GMT",0))
     }
+
+
+    @Test
+    fun retryAfterStrictBoundaryAndUnicodeParity() {
+        val values=listOf("0" to 0L,"5" to 5000L," 0003 " to 3000L,
+            "Thu, 01 Jan 1970 00:00:05 GMT" to 5000L,
+            "Wed, 31 Dec 1969 23:59:59 GMT" to 0L,
+            "Fri, 30 Feb 2024 00:00:00 GMT" to 2000L,
+            "Fri, 01 Jan 1970 00:00:05 GMT" to 2000L,
+            "Thu, 01 Jan 1970 00:00:05 GMT junk" to 2000L,
+            "-1" to 2000L,"+3" to 2000L,"1.5" to 2000L,"1e3" to 2000L,
+            "999999999999999999999" to 2000L,"2147484" to 2000L,
+            "2147483" to 2147483000L,"12junk" to 2000L)
+        values.forEach { (raw,expected)-> assertEquals(raw,expected,AuthFormRules.retryAfterMillis(raw,0)) }
+        assertEquals(2000L,AuthFormRules.retryAfterMillis(null,0))
+        assertEquals(2000L,AuthFormRules.retryAfterMillis("Thu, 01 Jan 1970 00:00:05 GMT",Long.MIN_VALUE))
+        val compat=RegistrationPolicy(72)
+        for(n in listOf(71,72,73,127,128,129)) {
+            val value="a".repeat(n)
+            assertEquals(n,AuthFormRules.passwordCharacters(value))
+            assertEquals(n,AuthFormRules.passwordBytes(value))
+            assertEquals(n>72,AuthFormRules.violatesPolicy(value,compat))
+        }
+        assertEquals(128,AuthFormRules.passwordCharacters("е\u0301".repeat(64)))
+        assertEquals(128,AuthFormRules.passwordCharacters("😀".repeat(128)))
+        assertFalse(AuthFormRules.passwordConfirmationMatches("é1234567","e\u03011234567"))
+        assertEquals(72,AuthFormRules.passwordBytes("😀".repeat(18)))
+        assertFalse(AuthFormRules.violatesPolicy("я".repeat(36),compat))
+        assertTrue(AuthFormRules.violatesPolicy("a".repeat(8)+"\u0000",compat))
+        assertFalse(AuthFormRules.violatesPolicy("a".repeat(8)+"\u0000",null))
+    }
 }
