@@ -534,6 +534,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var dmDirectoryInspection by remember { mutableStateOf<PeerDirectoryInspection?>(null) }
     var dmDirectoryMessage by remember { mutableStateOf<String?>(null) }
     var dmDirectoryBusy by remember { mutableStateOf(false) }
+    var safetyDialogPeer by remember(state.accountUid) { mutableStateOf<String?>(null) }
     var dmEncryptionGeneration by remember { mutableStateOf(0) }
     var selectedMessageUid by remember { mutableStateOf<String?>(null) }
     var actionMode by remember { mutableStateOf<String?>(null) }
@@ -1231,6 +1232,17 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     NestedBackHandler(enabled = appBackDestination(section, personReturnSection) != null && !showRoomPanel) {
         navigateBack()
     }
+    val canCompareSafety = section == AppSection.MESSENGER_CHAT &&
+        ru.pubchat.app.ui.components.safetyNumberUiAvailable(dmEncryption, dmEncryptionLoading, dmEncryptionError,
+            dmDirectoryInspection?.requiresAcknowledgement == true) && !dmDirectoryBusy
+    LaunchedEffect(canCompareSafety, activeDialog?.partnerUid) {
+        if (!canCompareSafety || safetyDialogPeer != activeDialog?.partnerUid) safetyDialogPeer = null
+    }
+    safetyDialogPeer?.takeIf { canCompareSafety && it == activeDialog?.partnerUid }?.let { peer ->
+        ru.pubchat.app.ui.components.SafetyNumberDialog(state.accountUid, peer,
+            load = { done -> controller.loadPeerSafetyNumbers(state.accountUid, peer, done) },
+            onDismiss = { safetyDialogPeer = null })
+    }
     if (showRoomPanel) activeSpace?.let { space ->
         RoomControlPanel(space, state.accountUid, controller,
             onClose = { showRoomPanel = false },
@@ -1498,6 +1510,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     directoryChanged = dmDirectoryInspection?.requiresAcknowledgement == true,
                     onCheckDirectory = ::inspectDirectory,
                     onAcknowledgeDirectory = ::acknowledgeDirectory,
+                    onCompareSafetyNumbers = { if (canCompareSafety) safetyDialogPeer = activeDialog?.partnerUid },
                     onSaveAttachment = { attachment, destination, done ->
                         controller.saveAttachment(attachment, destination, done)
                     },
@@ -2588,6 +2601,7 @@ internal fun MessengerChatContent(
     onActionDraft: (String) -> Unit,
     onSend: () -> Unit,
     onAction: (String) -> Unit,
+    onCompareSafetyNumbers: (() -> Unit)? = null,
 ) {
     val listState = rememberChatTimelineState(dialog?.partnerUid, messages.lastOrNull()?.let(::messageRowKey))
     val context = LocalContext.current
@@ -2755,6 +2769,13 @@ internal fun MessengerChatContent(
             if (directoryChanged) TextButton(onClick = onAcknowledgeDirectory, enabled = !directoryBusy,
                 modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
                 Text("Я заметил изменение")
+            }
+            if (onCompareSafetyNumbers != null && dialog != null &&
+                ru.pubchat.app.ui.components.safetyNumberUiAvailable(encryption, encryptionLoading, encryptionError, directoryChanged)) {
+                TextButton(onClick = onCompareSafetyNumbers, enabled = !directoryBusy,
+                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("Сравнить коды устройств")
+                }
             }
         }
         directoryStatus?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
