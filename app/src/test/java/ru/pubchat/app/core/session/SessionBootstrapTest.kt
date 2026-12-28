@@ -18,18 +18,17 @@ class SessionBootstrapTest {
         identity: () -> String = { "verified" },
         spaces: () -> List<String> = { listOf("room") },
     ): SessionBootstrap.Result<String, List<String>> {
-        val result = SessionBootstrap.restore(
+        return SessionBootstrap.restore(
             hasCredentials = { stored.access || stored.refresh },
             loadIdentity = identity,
             identityRejected = { it is PubChatApi.ApiFailure && SessionBootstrap.identityRejected(it.code, it.message) },
+            clearRejectedSession = {
+                stored.access = false
+                stored.refresh = false
+                stored.clears++
+            },
             loadSpaces = spaces,
         )
-        if (result == SessionBootstrap.Result.Rejected) {
-            stored.access = false
-            stored.refresh = false
-            stored.clears++
-        }
-        return result
     }
 
     @Test fun noStoredCredentialDoesNotQueryServer() {
