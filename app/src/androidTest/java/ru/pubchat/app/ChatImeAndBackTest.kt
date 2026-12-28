@@ -1,0 +1,203 @@
+package ru.pubchat.app
+
+import android.graphics.Bitmap
+import android.content.ContentValues
+import android.os.Build
+import android.provider.MediaStore
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.test.espresso.Espresso.pressBack
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import ru.pubchat.app.core.network.ConversationEffectiveMode
+import ru.pubchat.app.core.network.ConversationSystemPolicy
+import ru.pubchat.app.core.network.MessengerEncryptionStatus
+import ru.pubchat.app.core.network.PubChatApi
+import ru.pubchat.app.ui.theme.PubChatTheme
+import ru.pubchat.app.ui.theme.pubChatBackdrop
+import java.io.File
+
+/**
+ * Runs actual SpaceChatContent and MessengerChatContent with synthetic state,
+ * the same scaffold/IME modifier and BackHandler used by the signed-in shell.
+ * No accounts, network, real messages or calls.
+ */
+@RunWith(AndroidJUnit4::class)
+class ChatImeAndBackTest {
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private fun imeBottom(): Int {
+        var result = 0
+        compose.runOnUiThread {
+            result = ViewCompat.getRootWindowInsets(compose.activity.window.decorView)
+                ?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+        }
+        return result
+    }
+
+    private fun screenshot(name: String) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val bitmap = instrumentation.uiAutomation.takeScreenshot()
+        try {
+            // Public MediaStore path on the disposable emulator survives AGP
+            // uninstalling the test package. No storage permission or real
+            // device data is involved.
+            if (Build.VERSION.SDK_INT >= 29) {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, "$name.png")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PubChat-CI")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values))
+                try {
+                    requireNotNull(resolver.openOutputStream(uri)).use {
+                        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                    val published = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                    resolver.update(uri, published, null, null)
+                } catch (failure: Throwable) {
+                    resolver.delete(uri, null, null)
+                    throw failure
+                }
+            } else {
+                val file = File(context.getExternalFilesDir("ui-qa"), "$name.png")
+                file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test fun space320RealImeAndBack() = exercise(AppSection.SPACE, 320)
+    @Test fun space390RealImeAndBack() = exercise(AppSection.SPACE, 390)
+    @Test fun messenger320RealImeAndBack() = exercise(AppSection.MESSENGER_CHAT, 320)
+    @Test fun messenger390RealImeAndBack() = exercise(AppSection.MESSENGER_CHAT, 390)
+
+    private fun exercise(initialSection: AppSection, width: Int) {
+        compose.activityRule.scenario.onActivity {
+            it.enableEdgeToEdge()
+            it.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        fun message(number: Int) = PubChatApi.ChatMessage("synthetic-$number", "Проверка сообщения $number",
+            "fixture", "Тест", "2026-01-01T10:00:00Z", "text")
+        var messages by mutableStateOf((1..25).map(::message))
+        val room = PubChatApi.SpaceSummary("fixture-room", "Тестовое пространство", null, null, null, "active", "member", null)
+        val dialog = PubChatApi.DialogSummary("fixture-peer", "Тестовый собеседник", "fixture", null, null, null, 0)
+        val encryption = MessengerEncryptionStatus(ConversationSystemPolicy.OPTIONAL,
+            ConversationEffectiveMode.PLAINTEXT, false)
+        val destination = appBackDestination(initialSection, AppSection.PEOPLE)
+        val kind = if(initialSection == AppSection.SPACE) "space" else "dm"
+        compose.setContent {
+            PubChatTheme(darkTheme = false) {
+                var section by remember { mutableStateOf(initialSection) }
+                var draft by remember { mutableStateOf("") }
+                var dialogVisible by remember { mutableStateOf(false) }
+                NestedBackHandler(enabled = appBackDestination(section, AppSection.PEOPLE) != null && !dialogVisible) {
+                    section = appBackDestination(section, AppSection.PEOPLE) ?: section
+                }
+                if (dialogVisible) AlertDialog(
+                    onDismissRequest = { dialogVisible = false },
+                    title = { Text("Тестовый диалог") },
+                    confirmButton = { TextButton(onClick = { dialogVisible = false }) { Text("Закрыть") } },
+                )
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Scaffold(
+                        modifier = Modifier.width(width.dp).fillMaxHeight(),
+                        topBar = { Row(Modifier.fillMaxWidth().statusBarsPadding().height(48.dp)) {
+                            Text("Раздел: ${section.name}", Modifier.weight(1f))
+                            TextButton(onClick = { dialogVisible = true }) { Text("Диалог") }
+                        } },
+                    ) { padding ->
+                        Box(Modifier.chatViewportInsets(padding).pubChatBackdrop()) {
+                            if (section == AppSection.SPACE) {
+                                SpaceChatContent(room, messages, "fixture", "connected", null, draft,
+                                    { draft = it }, null, false, {}, {}, {}, {},
+                                    { _, _, done -> done(null) }, { _, done -> done(null, null) },
+                                    {}, {}, {})
+                            } else if (section == AppSection.MESSENGER_CHAT) {
+                                MessengerChatContent(
+                                    onCall = {}, dialog = dialog, messages = messages,
+                                    decryptedE2ee = emptyMap(), onEncryptedPreview = { _, done -> done(null, null) },
+                                    e2eeReceiveError = null, onRetryE2ee = {}, pendingEncryptedIds = emptyList(),
+                                    pendingEncryptedLoading = false, onRetryPendingEncrypted = {},
+                                    currentAccountUid = "fixture", connection = "connected", error = null,
+                                    encryption = encryption, encryptionLoading = false, encryptionError = null,
+                                    sending = false, onEncryptionRetry = {}, directoryStatus = null,
+                                    directoryBusy = false, directoryChanged = false, onCheckDirectory = {},
+                                    onAcknowledgeDirectory = {}, onSaveAttachment = { _, _, done -> done(null) },
+                                    onPreviewAttachment = { _, done -> done(null, null) },
+                                    onEncryptedAttach = {}, draft = draft, onDraft = { draft = it },
+                                    selectedUid = null, onSelect = {}, actionMode = null, actionDraft = "",
+                                    onActionMode = {}, onActionDraft = {}, onSend = {}, onAction = {},
+                                )
+                            } else Text("Список: ${section.name}")
+                        }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Проверка сообщения 25").assertIsDisplayed()
+        compose.onNodeWithTag("chat-composer-input").assertIsDisplayed()
+        screenshot("$kind-$width-before-ime")
+        compose.onNodeWithTag("chat-composer-input").performClick().performTextInput("Тест")
+        compose.waitUntil(15_000) { imeBottom() > 0 }
+        compose.onNodeWithTag("chat-composer-input").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Отправить сообщение").assertIsDisplayed()
+        compose.onNodeWithText("Проверка сообщения 25").assertIsDisplayed()
+
+        // Actual native keyboard in CI: full composer and send control above its top edge.
+        var decorHeight = 0
+        compose.runOnUiThread { decorHeight = compose.activity.window.decorView.height }
+        val imeTop = decorHeight - imeBottom()
+        val composerBounds = compose.onNodeWithTag("chat-composer-input").fetchSemanticsNode().boundsInRoot
+        val sendBounds = compose.onNodeWithContentDescription("Отправить сообщение").fetchSemanticsNode().boundsInRoot
+        assertTrue("Composer behind IME: $composerBounds, imeTop=$imeTop", composerBounds.bottom <= imeTop + 2)
+        assertTrue("Send control behind IME: $sendBounds, imeTop=$imeTop", sendBounds.bottom <= imeTop + 2)
+        screenshot("$kind-$width-ime-geometry")
+        val minTouch = 48 * compose.activity.resources.displayMetrics.density - 2
+        assertTrue("Composer touch height: ${composerBounds.height}px, required ${minTouch}px", composerBounds.height >= minTouch)
+        assertTrue("Send touch height: ${sendBounds.height}px, required ${minTouch}px", sendBounds.height >= minTouch)
+        compose.runOnIdle { messages = messages + message(26) }
+        compose.onNodeWithText("Проверка сообщения 26").assertIsDisplayed()
+        screenshot("$kind-$width-ime")
+        pressBack()
+        compose.waitUntil(15_000) { imeBottom() == 0 }
+        compose.onNodeWithText("Раздел: ${initialSection.name}").assertIsDisplayed()
+        compose.onNodeWithText("Проверка сообщения 26").assertIsDisplayed()
+        compose.onNodeWithTag("chat-composer-input").assertIsDisplayed()
+        // An intentional reading position is not reset when a new message arrives.
+        compose.onNodeWithTag("chat-history").performScrollToIndex(10)
+        compose.onNodeWithText("Проверка сообщения 26").assertIsNotDisplayed()
+        compose.runOnIdle { messages = messages + message(27) }
+        compose.onNodeWithText("Проверка сообщения 27").assertIsNotDisplayed()
+        // Native dialog consumes its own Back; next Back returns to the list.
+        compose.onNodeWithText("Диалог").performClick()
+        compose.onNodeWithText("Тестовый диалог").assertIsDisplayed()
+        pressBack()
+        compose.onNodeWithText("Тестовый диалог").assertDoesNotExist()
+        compose.onNodeWithText("Раздел: ${initialSection.name}").assertIsDisplayed()
+        pressBack()
+        compose.onNodeWithText("Список: ${destination?.name}").assertIsDisplayed()
+    }
+}

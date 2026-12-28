@@ -6,7 +6,6 @@ import ru.pubchat.app.core.auth.AuthFormRules
 import androidx.compose.foundation.layout.imePadding
 
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import android.Manifest
 import android.app.Activity
@@ -16,6 +15,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.unit.Dp
@@ -33,11 +33,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
 import androidx.compose.material3.Button
@@ -249,6 +247,8 @@ private fun AuthScreen(
         password = ""
         confirmation = ""
     }
+
+    NestedBackHandler(enabled = registration && !submitting) { selectMode(false) }
 
     fun submit() {
         if (!canSubmit) return
@@ -1183,7 +1183,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                         }
                     }
                     if (callPhase == "active" || callPhase == "video_track") {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             TextButton(onClick = { callMuted = !callMuted; controller.setCallMuted(callMuted) }) {
                                 Text(if (callMuted) "Включить микрофон" else "Выключить микрофон")
                             }
@@ -1212,8 +1212,24 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         )
     }
 
-    BackHandler(enabled = section == AppSection.SPACE && !showRoomPanel) {
-        controller.closeSpace(); section = AppSection.SPACES
+    fun navigateBack() {
+        val destination = appBackDestination(section, personReturnSection) ?: return
+        if (section == AppSection.MESSENGER_CHAT && selectedMessageUid != null) {
+            selectedMessageUid = null
+            actionMode = null
+            actionDraft = ""
+            return
+        }
+        when (section) {
+            AppSection.SPACE -> controller.closeSpace()
+            AppSection.PERSON -> if (destination == AppSection.FRIENDSHIPS) loadFriendships()
+            AppSection.MESSENGER_CHAT -> activeDialog = null
+            else -> Unit
+        }
+        section = destination
+    }
+    NestedBackHandler(enabled = appBackDestination(section, personReturnSection) != null && !showRoomPanel) {
+        navigateBack()
     }
     if (showRoomPanel) activeSpace?.let { space ->
         RoomControlPanel(space, state.accountUid, controller,
@@ -1229,7 +1245,11 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                if (section == AppSection.SPACE) IconButton(onClick = { controller.closeSpace(); section = AppSection.SPACES }, modifier = Modifier.size(48.dp).semantics { contentDescription = "К списку пространств" }) { Text("‹", fontSize = 30.sp) }
+                if (appBackDestination(section, personReturnSection) != null) {
+                    IconButton(onClick = ::navigateBack, modifier = Modifier.size(48.dp).semantics {
+                        contentDescription = if (section == AppSection.SPACE) "К списку пространств" else "Назад"
+                    }) { Text("‹", fontSize = 30.sp) }
+                }
                 Column(Modifier.weight(1f).let { if (section == AppSection.SPACE) it.clickable { showRoomPanel = true } else it }) {
                     Text(
                         when (section) {
@@ -1245,6 +1265,8 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     )
                     when (section) {
                         AppSection.SPACE -> Text("● ${connectionLabel(connection)}", fontSize = 10.sp, color = if (connection == "connected") MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1259,17 +1281,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                         Text("Инфо", style = MaterialTheme.typography.labelLarge)
                     }
                 }
-                if (section == AppSection.PERSON || section == AppSection.MESSENGER_CHAT || section == AppSection.FRIENDSHIPS) {
-                    TextButton(onClick = {
-                        when (section) {
-                            AppSection.SPACE -> { controller.closeSpace(); section = AppSection.SPACES }
-                            AppSection.PERSON -> { section = personReturnSection; if (section == AppSection.FRIENDSHIPS) loadFriendships() }
-                            AppSection.FRIENDSHIPS -> section = AppSection.PEOPLE
-                            AppSection.MESSENGER_CHAT -> { activeDialog = null; section = AppSection.MESSENGER }
-                            else -> Unit
-                        }
-                    }) { Text(if (section == AppSection.SPACE) "← Пространства" else "Назад") }
-                } else if (section == AppSection.PROFILE) {
+                if (section == AppSection.PROFILE) {
                     TextButton(onClick = { controller.logout(onState) }) { Text("Выйти") }
                 }
             }
@@ -1306,7 +1318,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
             }
         },
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).pubChatBackdrop()) {
+        Box(Modifier.chatViewportInsets(padding).pubChatBackdrop()) {
             Crossfade(targetState = section, animationSpec = tween(180), label = "Разделы PubChat") { visibleSection ->
               when (visibleSection) {
                 AppSection.SPACES -> SpacesContent(state, controller, onState, ::openSpace)
@@ -2150,13 +2162,13 @@ private fun PersonContent(
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<PubChatApi.ChatMessage>, currentAccountUid: String, connection: String, error: String?, draft: String, onDraft: (String) -> Unit,
+internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<PubChatApi.ChatMessage>, currentAccountUid: String, connection: String, error: String?, draft: String, onDraft: (String) -> Unit,
     reply: PubChatApi.ChatMessage?, sending: Boolean, onReply: (PubChatApi.ChatMessage) -> Unit, onCancelReply: () -> Unit,
     onAttach: (android.net.Uri) -> Unit, onVoiceNote: (java.io.File) -> Unit,
     onSaveAttachment: (PubChatApi.Attachment, android.net.Uri, (String?) -> Unit) -> Unit,
     onPreviewAttachment: (PubChatApi.Attachment, (java.io.File?, String?) -> Unit) -> Unit,
     onVoiceError: (String) -> Unit, onRetryPending: () -> Unit, onSend: () -> Unit) {
-    val listState = rememberLazyListState()
+    val listState = rememberChatTimelineState(space?.uid, messages.lastOrNull()?.let(::messageRowKey))
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val recorder = remember(space?.uid) { SpaceVoiceRecorder(context.applicationContext) }
@@ -2204,15 +2216,6 @@ private fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pub
                 .onFailure { onVoiceError(it.message ?: "Не удалось начать запись") }
         } else microphonePermission.launch(permission)
     }
-    var initialScroll by remember(space?.uid) { mutableStateOf(false) }
-    LaunchedEffect(space?.uid, messages.lastOrNull()?.uid) {
-        if (messages.isNotEmpty()) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            if (!initialScroll || lastVisible >= messages.size - 3) {
-                listState.scrollToItem(messages.lastIndex); initialScroll = true
-            }
-        }
-    }
     Column(Modifier.fillMaxSize()) {
         if (connection != "connected") {
             Text(connectionLabel(connection),
@@ -2225,14 +2228,15 @@ private fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pub
             Text(it, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState,
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat-history"), state = listState,
+            reverseLayout = messages.isNotEmpty(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp, if (messages.isEmpty()) Alignment.Top else Alignment.Bottom)) {
             if (messages.isEmpty()) item { Text(if (connection == "connected") "Здесь пока тихо. Начните разговор." else "Подключаем разговор…") }
-            items(messages, key = ::messageRowKey) { message ->
+            items(messages.asReversed(), key = ::messageRowKey) { message ->
                 val source = messages.find { it.uid == message.replyToUid }
                 RoomMessageCard(message, message.senderUid == currentAccountUid, source,
-                    onReplyJump = source?.let { { scope.launch { listState.animateScrollToItem(messages.indexOf(it)) }; Unit } },
+                    onReplyJump = source?.let { { scope.launch { listState.animateScrollToItem(messages.lastIndex - messages.indexOf(it)) }; Unit } },
                     onReply = if (message.contentType != "deleted" && !message.uid.startsWith("local:")) { { onReply(message) } } else null,
                     onSaveAttachment = onSaveAttachment,
                     onPreviewAttachment = onPreviewAttachment)
@@ -2547,7 +2551,7 @@ private fun SpaceVoiceDraftReview(
 }
 
 @Composable
-private fun MessengerChatContent(
+internal fun MessengerChatContent(
     onCall: (Boolean) -> Unit,
     dialog: PubChatApi.DialogSummary?,
     messages: List<PubChatApi.ChatMessage>,
@@ -2585,6 +2589,7 @@ private fun MessengerChatContent(
     onSend: () -> Unit,
     onAction: (String) -> Unit,
 ) {
+    val listState = rememberChatTimelineState(dialog?.partnerUid, messages.lastOrNull()?.let(::messageRowKey))
     val context = LocalContext.current
     val previewFile = remember(dialog?.partnerUid) { mutableStateOf<File?>(null) }
     var previewTarget by remember(dialog?.partnerUid) {
@@ -2709,10 +2714,18 @@ private fun MessengerChatContent(
         }
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            dialog?.handle?.let { Text("@$it", Modifier.weight(1f).padding(horizontal = 14.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            TextButton(onClick = { onCall(false) }, enabled = dialog != null && connection == "connected") { Text("☎") }
-            TextButton(onClick = { onCall(true) }, enabled = dialog != null && connection == "connected") { Text("Видео") }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(dialog?.handle?.let { "@$it" } ?: dialog?.displayName.orEmpty(), Modifier.weight(1f),
+                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            IconButton(onClick = { onCall(false) }, enabled = dialog != null && connection == "connected",
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Голосовой звонок" }) {
+                Text("☎", fontSize = 22.sp)
+            }
+            IconButton(onClick = { onCall(true) }, enabled = dialog != null && connection == "connected",
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Видеозвонок" }) {
+                Icon(painterResource(R.drawable.ic_video_note), contentDescription = null, modifier = Modifier.size(22.dp))
+            }
         }
         val transportReady = encryption?.canUseLegacyTransport == true ||
             (encryption?.effectiveMode ==
@@ -2733,11 +2746,14 @@ private fun MessengerChatContent(
                 Text("Повторить проверку шифрования")
             }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onCheckDirectory, enabled = dialog != null && !directoryBusy) {
+        androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = onCheckDirectory, enabled = dialog != null && !directoryBusy,
+                modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
                 Text(if (directoryBusy) "Проверяем каталог…" else "Проверить ключи устройств")
             }
-            if (directoryChanged) TextButton(onClick = onAcknowledgeDirectory, enabled = !directoryBusy) {
+            if (directoryChanged) TextButton(onClick = onAcknowledgeDirectory, enabled = !directoryBusy,
+                modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
                 Text("Я заметил изменение")
             }
         }
@@ -2762,9 +2778,11 @@ private fun MessengerChatContent(
             it.senderUid == dialog?.partnerUid && !decryptedE2ee.containsKey(it.uid) }) {
             TextButton(onClick = onRetryE2ee, modifier = Modifier.padding(horizontal = 10.dp)) { Text("Повторить расшифровку E2EE") }
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat-history"), state = listState,
+            reverseLayout = messages.isNotEmpty(), contentPadding = PaddingValues(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp, if (messages.isEmpty()) Alignment.Top else Alignment.Bottom)) {
             if (messages.isEmpty()) item { Text(if (connection == "connected") "Можно начать с простого «привет»." else "Загружаем личный разговор…") }
-            items(messages, key = ::messageRowKey) { message ->
+            items(messages.asReversed(), key = ::messageRowKey) { message ->
                 Column {
                     val trusted = decryptedE2ee[message.uid]
                     val safeMessage = if (message.contentType == "e2ee") message.copy(
@@ -2787,12 +2805,12 @@ private fun MessengerChatContent(
                         ) { Text("🔒 Открыть зашифрованное вложение") }
                     }
                     if (selectedUid == message.uid && message.contentType != "e2ee") {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(onClick = { onActionMode("reply") }) { Text("Ответ") }
-                            TextButton(onClick = { onAction("react") }) { Text("👍") }
-                            if (message.senderUid == currentAccountUid) TextButton(onClick = { onActionMode("edit") }) { Text("Изменить") }
-                            if (message.senderUid == currentAccountUid) TextButton(onClick = { onAction("delete") }) { Text("Удалить") }
-                            TextButton(onClick = { onAction("forward") }) { Text("Переслать") }
+                        androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            TextButton(onClick = { onActionMode("reply") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Ответ") }
+                            TextButton(onClick = { onAction("react") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("👍") }
+                            if (message.senderUid == currentAccountUid) TextButton(onClick = { onActionMode("edit") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Изменить") }
+                            if (message.senderUid == currentAccountUid) TextButton(onClick = { onAction("delete") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Удалить") }
+                            TextButton(onClick = { onAction("forward") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Переслать") }
                         }
                         if (actionMode == "reply" || actionMode == "edit") {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -2911,12 +2929,14 @@ private fun Composer(
         BasicTextField(
             value = draft,
             onValueChange = onDraft,
-            modifier = Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surface)
+            modifier = Modifier.weight(1f).testTag("chat-composer-input").clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surface)
                 .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
-                .heightIn(min = 48.dp, max = 136.dp).padding(horizontal = 14.dp, vertical = 13.dp),
+                .heightIn(min = 48.dp, max = 136.dp),
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 16.sp),
             decorationBox = { field ->
-                Box {
+                // Keep the padding inside BasicTextField's decoration so its
+                // entire 48dp surface is the real focus/touch target.
+                Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp)) {
                     if (draft.isEmpty()) Text(if (enabled) "Сообщение…" else "Соединение…",
                         fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     field()
