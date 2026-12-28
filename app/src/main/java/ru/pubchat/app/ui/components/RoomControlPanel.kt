@@ -105,7 +105,7 @@ internal fun RoomControlPanel(
             action(moderationAction, target, detail = reason) { moderationTarget = null; reason = "" }
         }) { Text("Применить") } }, dismissButton = { TextButton(onClick = { moderationTarget = null }) { Text("Отмена") } })
 
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = { if (tab != "overview") tab = "overview" else onClose() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize().padding(start = 12.dp), shape = RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -126,7 +126,7 @@ internal fun RoomControlPanel(
                     tabs.chunked(3).forEach { group ->
                         Row(Modifier.fillMaxWidth()) {
                             group.forEach { (key, title) ->
-                                TextButton(onClick = { tab = key }, contentPadding = PaddingValues(horizontal = 3.dp), modifier = Modifier.weight(1f).height(32.dp)
+                                TextButton(onClick = { tab = key }, contentPadding = PaddingValues(horizontal = 3.dp), modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                     .background(if (key == tab) MaterialTheme.colorScheme.primary.copy(alpha = .10f) else androidx.compose.ui.graphics.Color.Transparent, RoundedCornerShape(6.dp))) {
                                     Text(title, fontSize = 12.sp, color = if (key == tab) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
