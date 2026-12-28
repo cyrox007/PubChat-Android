@@ -139,12 +139,53 @@ jobs:
           bash scripts/verify-android-qa-apk.sh "$APK"
           rm -f "$QA_KEY"
 
+  chat-ui-emulator:
+    name: Android IME and Back Compose instrumentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: gradle/actions/setup-gradle@v4
+      - run: chmod +x ./gradlew
+      - name: Enable KVM for dedicated synthetic emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run actual Compose UI and native keyboard checks
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            adb shell settings put secure show_ime_with_hard_keyboard 1
+            ./gradlew :app:connectedDebugAndroidTest --stacktrace
+            mkdir -p ui-qa
+            adb pull /sdcard/Android/data/ru.pubchat.app.debug/files/ui-qa/. ui-qa/
+      - name: Upload synthetic UI evidence and test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-chat-ime-ui
+          path: |
+            ui-qa/
+            app/build/reports/androidTests/connected/
+          if-no-files-found: warn
+
   # Real device QA must use one stable signing certificate on every run.
   # Runs only on trusted master pushes, after BOTH existing CI matrix legs pass.
   # When QA secrets are absent no misleading "upgradeable" APK is published.
   signed-device-qa:
     name: Signed Android device QA APK
-    needs: [android]
+    needs: [android, chat-ui-emulator]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 30
