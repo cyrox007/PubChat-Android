@@ -102,6 +102,29 @@ jobs:
         run: ./gradlew lintDebug --stacktrace
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
+      - name: Build temporary owner update APK (ephemeral CI certificate)
+        if: matrix.firebase == 'disabled' && github.event_name == 'pull_request' && github.head_ref == 'build/android-owner-update-20261228'
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleDebug --stacktrace -PPUBCHAT_TEST_VERSION_CODE=2
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          bash scripts/verify-android-qa-apk.sh "$APK" OWNER_UPDATE_CI_CERT.txt
+          sha256sum "$APK" > OWNER_UPDATE_APK_SHA256.txt
+          cat OWNER_UPDATE_APK_SHA256.txt
+          cat OWNER_UPDATE_CI_CERT.txt
+      - name: Publish temporary owner update APK (must be re-signed locally)
+        if: matrix.firebase == 'disabled' && github.event_name == 'pull_request' && github.head_ref == 'build/android-owner-update-20261228'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pubchat-owner-update-debug-v2-RESIGN-REQUIRED
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            OWNER_UPDATE_APK_SHA256.txt
+            OWNER_UPDATE_CI_CERT.txt
+          if-no-files-found: error
+          retention-days: 1
+
       # The .ci package does NOT replace either ru.pubchat.app or
       # ru.pubchat.app.debug. It is signed with an ephemeral runner key.
       - name: Build isolated disposable CI APK
