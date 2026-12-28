@@ -25,13 +25,16 @@ internal object SessionBootstrap {
         hasCredentials: () -> Boolean,
         loadIdentity: () -> I,
         identityRejected: (Exception) -> Boolean,
+        clearRejectedSession: () -> Unit,
         loadSpaces: () -> S,
     ): Result<I, S> {
         if (!hasCredentials()) return Result.Missing
         val identity = try {
             loadIdentity()
         } catch (failure: Exception) {
-            return if (identityRejected(failure)) Result.Rejected else Result.Unavailable
+            if (!identityRejected(failure)) return Result.Unavailable
+            clearRejectedSession()
+            return Result.Rejected
         }
         // A catalog failure is not proof of invalid identity. Revalidate on retry.
         val spaces = try {
