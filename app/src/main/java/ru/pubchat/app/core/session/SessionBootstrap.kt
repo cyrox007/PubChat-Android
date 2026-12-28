@@ -13,6 +13,14 @@ internal object SessionBootstrap {
         data class Ready<I, S>(val identity: I, val spaces: S) : Result<I, S>
     }
 
+    // Only structured error codes from the identity /me and /refresh
+    // endpoints are authoritative. A proxy or CSRF 401 is not.
+    fun identityRejected(status: Int, errorType: String?): Boolean =
+        status == 401 && errorType in setOf(
+            "missing_token", "invalid_token", "invalid_session", "session_revoked",
+            "invalid_refresh_token", "session_not_found", "session_mismatch", "invalid_subject",
+        )
+
     fun <I, S> restore(
         hasCredentials: () -> Boolean,
         loadIdentity: () -> I,
