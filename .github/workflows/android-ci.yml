@@ -102,6 +102,42 @@ jobs:
         run: ./gradlew lintDebug --stacktrace
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
+      # One owner-approved temporary update artifact; not a release or a merge candidate.
+      - name: Build temporary owner code3 APK (ephemeral CI certificate)
+        if: matrix.firebase == 'disabled' && github.event_name == 'pull_request' && github.head_ref == 'build/android-owner-update-code3-20261228'
+        env:
+          OWNER_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OWNER_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$OWNER_BASE_SHA" = "d5044e6f67b1278ddb18e0beba37b7a0658e82a2"
+          # Checkout is the PR merge ref; compare the exact source trees by
+          # fetching only the pinned public base commit, not arbitrary history.
+          git fetch --no-tags --depth=1 origin "$OWNER_BASE_SHA"
+          test "$(git diff --name-only "$OWNER_BASE_SHA" HEAD)" = ".github/workflows/android-ci.yml"
+          ./gradlew :app:assembleDebug --stacktrace -PPUBCHAT_TEST_VERSION_CODE=3
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          mkdir -p owner-update
+          bash scripts/verify-android-qa-apk.sh "$APK" owner-update/CERT_SHA256.txt
+          AAPT="$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools" -maxdepth 2 -name aapt | sort -V | tail -n 1)"
+          test -x "$AAPT"
+          "$AAPT" dump badging "$APK" | grep "^package:" > owner-update/PACKAGE.txt
+          grep -q "name='ru.pubchat.app.debug' versionCode='3'" owner-update/PACKAGE.txt
+          cp "$APK" owner-update/app-debug.apk
+          (cd owner-update && sha256sum app-debug.apk > APK_SHA256.txt)
+          printf 'source=%s\nsource_tree=%s\nworkflow_head=%s\n' "$OWNER_BASE_SHA" "$(git rev-parse "$OWNER_BASE_SHA^{tree}")" "$OWNER_HEAD_SHA" > owner-update/SOURCE.txt
+          cat owner-update/{PACKAGE,CERT_SHA256,APK_SHA256,SOURCE}.txt
+      - name: Publish temporary owner code3 APK (must be re-signed locally)
+        if: matrix.firebase == 'disabled' && github.event_name == 'pull_request' && github.head_ref == 'build/android-owner-update-code3-20261228'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pubchat-owner-update-debug-v3-RESIGN-REQUIRED
+          path: owner-update/
+          if-no-files-found: error
+          retention-days: 1
+
       # The .ci package does NOT replace either ru.pubchat.app or
       # ru.pubchat.app.debug. It is signed with an ephemeral runner key.
       - name: Build isolated disposable CI APK
