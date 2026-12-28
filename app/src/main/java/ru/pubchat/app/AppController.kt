@@ -86,7 +86,9 @@ class AppController(context: Context) {
         if (uiClosed) return
         if (state is AppState.SignedOut) {
             authForm.failSubmission(state.retryUntilElapsed,state.compatibilityRejected)
-        } else if (state is AppState.SignedIn && uiState !is AppState.SignedIn) {
+        } else if ((state is AppState.SignedIn && uiState !is AppState.SignedIn) ||
+            (state is AppState.Recovering && uiState is AppState.SignedOut)) {
+            // Authentication already succeeded. Recovery needs the saved session, never the entered password.
             authForm.completeSubmission()
         }
         uiState = state
@@ -280,19 +282,31 @@ class AppController(context: Context) {
             onState(AppState.SignedOut("Введите логин и пароль"))
             return
         }
+        submitIdentity(onState) { api.login(identifier, password) }
+    }
+
+    /** Separate authentication/persistence from optional catalog loading. A temporary catalog
+     * error must not discard a confirmed login or force a second registration POST. */
+    private fun submitIdentity(onState: (AppState) -> Unit, authenticate: () -> PubChatApi.Identity) {
         executor.execute {
             runCatching {
-                val identity = api.login(identifier, password)
-                if (uiClosed) throw java.util.concurrent.CancellationException()
-                saveIdentitySession(identity)
-                identity to api.spaces()
-            }.onSuccess { (identity, spaces) -> main.post { onState(identity.toSignedIn(spaces)) } }
-                .onFailure { error ->
-                    if (!uiClosed) {
-                        session.clearSession()
-                        main.post { if (!uiClosed) onState(authFailure(error)) }
-                    }
+                SessionBootstrap.admit(authenticate, persistIdentity = { identity ->
+                    if (uiClosed || closed) throw java.util.concurrent.CancellationException()
+                    saveIdentitySession(identity)
+                }, loadSpaces = { authenticated { api.spaces() } })
+            }.onSuccess { result -> main.post {
+                if (!uiClosed && !closed) when (result) {
+                    is SessionBootstrap.Result.Ready -> onState(result.identity.toSignedIn(result.spaces))
+                    SessionBootstrap.Result.Unavailable -> onState(AppState.Recovering)
+                    SessionBootstrap.Result.Missing, SessionBootstrap.Result.Rejected -> onState(AppState.Recovering)
                 }
+            } }.onFailure { error ->
+                // Only an auth/persistence failure reaches this path, not catalog failure.
+                if (!uiClosed && !closed) {
+                    session.clearSession()
+                    main.post { if (!uiClosed && !closed) onState(authFailure(error)) }
+                }
+            }
         }
     }
 
@@ -324,19 +338,8 @@ class AppController(context: Context) {
             onState(AppState.SignedOut("@handle — от 3 символов, пароль — от 8"))
             return
         }
-        executor.execute {
-            runCatching {
-                val identity = api.register(handle, displayName, email.ifBlank { null }, password, socialIntent)
-                if (uiClosed) throw java.util.concurrent.CancellationException()
-                saveIdentitySession(identity)
-                identity to api.spaces()
-            }.onSuccess { (identity, spaces) -> main.post { onState(identity.toSignedIn(spaces)) } }
-                .onFailure { error ->
-                    if (!uiClosed) {
-                        session.clearSession()
-                        main.post { if (!uiClosed) onState(authFailure(error)) }
-                    }
-                }
+        submitIdentity(onState) {
+            api.register(handle, displayName, email.ifBlank { null }, password, socialIntent)
         }
     }
 

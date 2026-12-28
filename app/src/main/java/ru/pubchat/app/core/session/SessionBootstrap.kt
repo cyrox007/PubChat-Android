@@ -36,7 +36,25 @@ internal object SessionBootstrap {
             clearRejectedSession()
             return Result.Rejected
         }
-        // A catalog failure is not proof of invalid identity. Revalidate on retry.
+        return completeAuthenticated(identity, loadSpaces)
+    }
+
+    /** Authentication and session persistence are completed before catalog loading.
+     * Any auth/persistence exception remains authoritative to the existing auth form;
+     * failure only in the catalog is instead a recoverable already-signed-in session.
+     */
+    fun <I, S> admit(
+        authenticate: () -> I,
+        persistIdentity: (I) -> Unit,
+        loadSpaces: () -> S,
+    ): Result<I, S> {
+        val identity = authenticate()
+        persistIdentity(identity)
+        return completeAuthenticated(identity, loadSpaces)
+    }
+
+    private fun <I, S> completeAuthenticated(identity: I, loadSpaces: () -> S): Result<I, S> {
+        // A catalog failure is not proof of invalid identity. Revalidate on manual retry.
         val spaces = try {
             loadSpaces()
         } catch (_: Exception) {
