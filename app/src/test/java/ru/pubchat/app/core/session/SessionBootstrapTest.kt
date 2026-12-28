@@ -21,7 +21,7 @@ class SessionBootstrapTest {
         val result = SessionBootstrap.restore(
             hasCredentials = { stored.access || stored.refresh },
             loadIdentity = identity,
-            identityRejected = { it is PubChatApi.ApiFailure && it.code == 401 },
+            identityRejected = { it is PubChatApi.ApiFailure && SessionBootstrap.identityRejected(it.code, it.message) },
             loadSpaces = spaces,
         )
         if (result == SessionBootstrap.Result.Rejected) {
@@ -44,6 +44,8 @@ class SessionBootstrapTest {
             IOException("offline"), SocketTimeoutException("timeout"),
             PubChatApi.ApiFailure(429, "busy"), PubChatApi.ApiFailure(503, "unavailable"),
             PubChatApi.ApiFailure(403, "restricted"),
+            PubChatApi.ApiFailure(401, "HTTP 401"),
+            PubChatApi.ApiFailure(401, "Не удалось получить защитный токен"),
         )) {
             val stored = Stored()
             var catalogCalls = 0
