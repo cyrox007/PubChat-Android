@@ -60,6 +60,7 @@ internal fun RoomMessageCard(
     onReplyJump: (() -> Unit)? = null,
     onReply: (() -> Unit)? = null,
     onSelect: (() -> Unit)? = null,
+    onReport: (() -> Unit)? = null,
     onSaveAttachment: ((PubChatApi.Attachment, Uri, (String?) -> Unit) -> Unit)? = null,
     onPreviewAttachment: ((PubChatApi.Attachment, (File?, String?) -> Unit) -> Unit)? = null,
 ) {
@@ -84,6 +85,7 @@ internal fun RoomMessageCard(
                             onClick = { replyMenuOpen = true },
                             onLongClick = onReply,
                         )
+                        onReport != null -> original.clickable(onClickLabel = "Действия с сообщением") { replyMenuOpen = true }
                         else -> original
                     }
                 },
@@ -202,14 +204,18 @@ internal fun RoomMessageCard(
                 }
             }
             }
-            if (onReply != null) {
+            if (onReply != null || onReport != null) {
                 DropdownMenu(
                     expanded = replyMenuOpen,
                     onDismissRequest = { replyMenuOpen = false },
                 ) {
-                    DropdownMenuItem(
+                    if (onReply != null) DropdownMenuItem(
                         text = { Text("Ответить") },
                         onClick = { replyMenuOpen = false; onReply() },
+                    )
+                    if (onReport != null) DropdownMenuItem(
+                        text = { Text("Пожаловаться") },
+                        onClick = { replyMenuOpen = false; onReport() },
                     )
                 }
             }

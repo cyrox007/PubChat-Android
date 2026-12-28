@@ -666,6 +666,14 @@ class PubChatApi(
 
     fun pendingIncomingCall(): JSONObject? = JSONObject(request("GET", "/calls/v1/pending-offer").body).optJSONObject("offer")
 
+    internal fun reportMessage(target: MessageReportTarget, category: ReportCategory, description: String): ReportReceipt =
+        parseReportReceipt(JSONObject(request("POST", "/trust-safety/v1/reports", messageReportPayload(target, category, description)).body), target, category)
+
+    internal fun ownReports(offset: Int, limit: Int = 20): OwnReportPage {
+        require(offset >= 0 && limit in 1..100)
+        return parseOwnReports(JSONObject(request("GET", "/trust-safety/v1/me/reports?limit=$limit&offset=$offset").body), offset, limit)
+    }
+
     fun editPrivateMessage(messageUid: String, content: String) {
         request("PATCH", "/messages/v2/messenger/$messageUid", JSONObject().put("content", content.trim()))
     }

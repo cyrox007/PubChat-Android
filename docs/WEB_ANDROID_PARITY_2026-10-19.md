@@ -17,7 +17,7 @@
 | Space Activities, повторы, напоминания | Web + API | Часть событий room panel | Нативный полноценный сценарий, server timezone |
 | Messenger текст и действия | Web + API | Базовый Messenger | Поведение отказов и network QA |
 | **Messenger native E2EE** | Web security policy + `crypto/v1` | **Device identity foundation** (this PR): Ed25519/X25519/signed prekeys, Android Keystore persistence, explicit registration/list/revoke. **No native encrypted send/decrypt or peer verification**. Legacy no-downgrade [#58](https://github.com/cyrox007/PubChat-Android/pull/58) merged | **P0 security:** sessions/envelopes, peer trust, multi-device, decrypt, attachments, physical interoperability and security review |
-| **Safety Center / reports / appeals** | Web + Trust & Safety API | **Нет полноценного сценария** | **P0 safety** |
+| **Safety Center / reports / appeals** | Web + Trust & Safety API | Жалобы на открытые сообщения Space/DM и собственная история (#64, текущая ветка); остальной Safety Center открыт | **P0: device/cross-client QA, ограничения и апелляции, согласованное раскрытие E2EE** |
 | Устройства, отзыв сессий | Web + Identity API | Нет полного editor | P1 |
 | Уведомления | Web + preferences | Notification center, FCM foundation | P1 preference editor + реальный FCM |
 | Calls/WebRTC | Web + signaling | Частичный native WebRTC | Реальные 2×OEM, Wi-Fi/LTE, фон, ICE/TURN |
@@ -57,3 +57,7 @@
 Перед любой реализацией проверить реальные merged PR и `master`; после каждого merge обновить здесь строку и GitHub issue #52 с отдельными состояниями **код, CI, физическое устройство**. Работа над экраном не закрывает весь пользовательский сценарий. Backend владеет permission/privacy/DM/E2EE; Android выполняет действия только с подтверждённым API и не имитирует серверные решения.
 
 Android release-ready только после проверенных пользовательских сценариев и реальной device-матрицы; зелёный Gradle не равен 1.0 parity.
+
+### Android #64 — отчёт о сообщении и собственные обращения
+
+Текущая ветка добавляет выбор причины и необязательное пояснение к подтверждённому чужому сообщению Space или обычного Messenger, серверный `POST /trust-safety/v1/reports`, отображение результата/дубликата и историю через `GET /trust-safety/v1/me/reports` с постраничной загрузкой. Клиент не отправляет содержимое выбранного сообщения, вложение или идентификатор автора, не читает модераторские доказательства. E2EE, собственные, удалённые и неподтверждённые локальные сообщения исключены. Это не реализация #148, ограничений/апелляций или всех будущих social/media жалоб. Точное состояние CI и физической проверки следует фиксировать отдельно в PR и #64; физическая приёмка пока не выполнена.
