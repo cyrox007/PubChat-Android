@@ -1256,51 +1256,31 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
 
     Scaffold(
         topBar = {
-            Row(
-                Modifier.fillMaxWidth().statusBarsPadding().background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                if (appBackDestination(section, personReturnSection) != null) {
-                    IconButton(onClick = ::navigateBack, modifier = Modifier.size(48.dp).semantics {
-                        contentDescription = if (section == AppSection.SPACE) "К списку пространств" else "Назад"
-                    }) { Text("‹", fontSize = 30.sp) }
-                }
-                Column(Modifier.weight(1f).let { if (section == AppSection.SPACE) it.clickable { showRoomPanel = true } else it }) {
-                    Text(
-                        when (section) {
-                            AppSection.SPACES -> "Пространства"
-                            AppSection.PEOPLE -> "Люди"
-                            AppSection.FRIENDSHIPS -> "Друзья и заявки"
-                            AppSection.MESSENGER -> "Чаты"
-                            AppSection.NOTIFICATIONS -> "Активность"
-                            AppSection.PROFILE -> "Профиль"
-                            AppSection.PERSON -> person?.displayName ?: "Образ"
-                            AppSection.SPACE -> activeSpace?.name ?: "Пространство"
-                            AppSection.MESSENGER_CHAT -> activeDialog?.displayName ?: "Разговор"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    )
-                    when (section) {
-                        AppSection.SPACE -> Text("● ${connectionLabel(connection)}", style = MaterialTheme.typography.bodySmall, color = if (connection == "connected") MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
-                        AppSection.MESSENGER, AppSection.MESSENGER_CHAT -> Text(connectionLabel(messengerConnection), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        else -> Text("@${state.handle}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                if (section == AppSection.SPACE) {
-                    TextButton(onClick = { showRoomPanel = true }, enabled = activeSpace != null,
-                        contentPadding = PaddingValues(horizontal = 10.dp),
-                        modifier = Modifier.height(48.dp).semantics { contentDescription = "Информация о пространстве" }) {
-                        Text("Инфо", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-                if (section == AppSection.PROFILE) {
-                    TextButton(onClick = { controller.logout(onState) }) { Text("Выйти") }
-                }
-            }
+            val backAvailable = appBackDestination(section, personReturnSection) != null
+            PubChatSectionHeader(
+                title = when (section) {
+                    AppSection.SPACES -> "Пространства"
+                    AppSection.PEOPLE -> "Люди"
+                    AppSection.FRIENDSHIPS -> "Друзья и заявки"
+                    AppSection.MESSENGER -> "Чаты"
+                    AppSection.NOTIFICATIONS -> "Активность"
+                    AppSection.PROFILE -> "Профиль"
+                    AppSection.PERSON -> person?.displayName ?: "Образ"
+                    AppSection.SPACE -> activeSpace?.name ?: "Пространство"
+                    AppSection.MESSENGER_CHAT -> activeDialog?.displayName ?: "Разговор"
+                },
+                subtitle = when (section) {
+                    AppSection.SPACE -> "● ${connectionLabel(connection)}"
+                    AppSection.MESSENGER, AppSection.MESSENGER_CHAT -> connectionLabel(messengerConnection)
+                    else -> "@${state.handle}"
+                },
+                connected = section == AppSection.SPACE && connection == "connected",
+                backLabel = if (section == AppSection.SPACE) "К списку пространств" else "Назад",
+                onBack = if (backAvailable) ::navigateBack else null,
+                showInfo = section == AppSection.SPACE,
+                onInfo = if (section == AppSection.SPACE && activeSpace != null) { { showRoomPanel = true } } else null,
+                onLogout = if (section == AppSection.PROFILE) { { controller.logout(onState) } } else null,
+            )
         },
         bottomBar = {
             if (section !in listOf(AppSection.SPACE, AppSection.PERSON, AppSection.MESSENGER_CHAT)) {
@@ -2003,6 +1983,35 @@ private fun PeopleContent(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun PubChatSectionHeader(
+    title: String, subtitle: String, connected: Boolean = false,
+    backLabel: String = "Назад", onBack: (() -> Unit)? = null,
+    showInfo: Boolean = false, onInfo: (() -> Unit)? = null, onLogout: (() -> Unit)? = null,
+) {
+    Row(
+        Modifier.fillMaxWidth().statusBarsPadding().background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 8.dp, vertical = 3.dp).testTag("pubchat-section-header"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        if (onBack != null) IconButton(onClick = onBack, modifier = Modifier.size(48.dp).semantics { contentDescription = backLabel }) {
+            Icon(painterResource(R.drawable.ic_back_arrow), contentDescription = null, modifier = Modifier.size(24.dp))
+        }
+        Column(Modifier.weight(1f).let { if (onInfo != null) it.clickable(onClick = onInfo) else it }) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = if (connected) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (showInfo) IconButton(onClick = { onInfo?.invoke() }, enabled = onInfo != null,
+            modifier = Modifier.size(48.dp).semantics { contentDescription = "Информация о пространстве" }) {
+            Icon(painterResource(R.drawable.ic_space_info), contentDescription = null, modifier = Modifier.size(24.dp))
+        }
+        if (onLogout != null) TextButton(onClick = onLogout) { Text("Выйти") }
     }
 }
 

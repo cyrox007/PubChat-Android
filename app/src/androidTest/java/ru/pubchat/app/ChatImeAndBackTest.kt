@@ -115,6 +115,7 @@ class ChatImeAndBackTest {
                     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Scaffold(Modifier.width(width.dp).fillMaxHeight(),
+                            topBar = { PubChatSectionHeader("Чаты", "В эфире") },
                             bottomBar = { RootChatNavigation(selected, 2) { selected = it } }) { padding ->
                             Box(Modifier.chatViewportInsets(padding).pubChatBackdrop()) {
                                 MessengerListContent(dialogs, false, null, emptyMap(), query, { query = it }, unread, { unread = it }, listState,
@@ -162,9 +163,10 @@ class ChatImeAndBackTest {
             ConversationEffectiveMode.PLAINTEXT, false)
         val destination = appBackDestination(initialSection, AppSection.PEOPLE)
         val kind = if(initialSection == AppSection.SPACE) "space" else "dm"
+        var section by mutableStateOf(initialSection)
+        var actualHeader by mutableStateOf(false)
         compose.setContent {
             PubChatTheme(darkTheme = false) {
-                var section by remember { mutableStateOf(initialSection) }
                 var draft by remember { mutableStateOf("") }
                 var dialogVisible by remember { mutableStateOf(false) }
                 NestedBackHandler(enabled = appBackDestination(section, AppSection.PEOPLE) != null && !dialogVisible) {
@@ -178,10 +180,18 @@ class ChatImeAndBackTest {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Scaffold(
                         modifier = Modifier.width(width.dp).fillMaxHeight(),
-                        topBar = { Row(Modifier.fillMaxWidth().statusBarsPadding().height(48.dp)) {
-                            Text("Раздел: ${section.name}", Modifier.weight(1f))
-                            TextButton(onClick = { dialogVisible = true }) { Text("Диалог") }
-                        } },
+                        topBar = {
+                            if (actualHeader) PubChatSectionHeader(
+                                title = if (initialSection == AppSection.SPACE) room.name else dialog.displayName,
+                                subtitle = if (initialSection == AppSection.SPACE) "● В эфире" else "В эфире", connected = initialSection == AppSection.SPACE,
+                                onBack = { section = destination ?: section },
+                                showInfo = initialSection == AppSection.SPACE,
+                                onInfo = if (initialSection == AppSection.SPACE) { { dialogVisible = true } } else null,
+                            ) else Row(Modifier.fillMaxWidth().statusBarsPadding().height(48.dp)) {
+                                Text("Раздел: ${section.name}", Modifier.weight(1f))
+                                TextButton(onClick = { dialogVisible = true }) { Text("Диалог") }
+                            }
+                        },
                     ) { padding ->
                         Box(Modifier.chatViewportInsets(padding).pubChatBackdrop()) {
                             if (section == AppSection.SPACE) {
@@ -253,5 +263,18 @@ class ChatImeAndBackTest {
         compose.onNodeWithText("Раздел: ${initialSection.name}").assertIsDisplayed()
         pressBack()
         compose.onNodeWithText("Список: ${destination?.name}").assertIsDisplayed()
+        // After the original IME/Back checks, render the actual production
+        // header on the same synthetic chat. This is native UI, not a mock.
+        compose.runOnIdle { section = initialSection; actualHeader = true }
+        compose.onNodeWithTag("pubchat-section-header").assertIsDisplayed()
+        compose.onNodeWithText("Проверка сообщения 27").assertIsDisplayed()
+        screenshot("ux-$kind-$width-real-header")
+        compose.onNodeWithTag("chat-composer-input").performClick()
+        compose.waitUntil(15_000) { imeBottom() > 0 }
+        compose.onNodeWithText("Проверка сообщения 27").assertIsDisplayed()
+        compose.onNodeWithTag("chat-composer-input").assertIsDisplayed()
+        screenshot("ux-$kind-$width-real-header-ime")
+        pressBack()
+        compose.waitUntil(15_000) { imeBottom() == 0 }
     }
 }
