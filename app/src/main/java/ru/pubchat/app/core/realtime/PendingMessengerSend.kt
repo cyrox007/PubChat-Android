@@ -9,6 +9,8 @@ internal data class PendingMessengerSend(
     val peerUid: String,
     val text: String,
     val encrypted: Boolean = false,
+    val plainAttachment: PlainMessageAttachment? = null,
+    val attachmentAttempted: Boolean = false,
 ) {
     fun canRetryEncrypted(peerUid: String, draft: String): Boolean =
         encrypted && this.peerUid == peerUid && this.text == draft.trim()
@@ -17,5 +19,5 @@ internal data class PendingMessengerSend(
         this.frontId == frontId && this.peerUid == peerUid
 
     fun shouldClearDraft(currentDraft: String): Boolean =
-        currentDraft.trim() == text
+        plainAttachment == null && currentDraft.trim() == text
 }

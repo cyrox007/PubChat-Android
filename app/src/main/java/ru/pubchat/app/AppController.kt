@@ -835,6 +835,56 @@ class AppController(context: Context) {
         }
     }
 
+    /** Prepare local bytes only, no upload. Recipient is immutable and reviewed before send. */
+    internal fun preparePlainPrivateAttachment(ownerUid: String, peerUid: String, uri: Uri,
+        onResult: (ru.pubchat.app.core.realtime.PlainMessageAttachment?, String?) -> Unit) {
+        val currentSubscription = messengerSubscription
+        val epoch = messengerEpoch
+        executor.execute {
+            runCatching {
+                val resolver = appContext.contentResolver
+                val mime = resolver.getType(uri) ?: error("Неизвестный тип файла")
+                var name = "Вложение"
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) name = cursor.getString(0) ?: name
+                }
+                val bytes = resolver.openInputStream(uri)?.use { ru.pubchat.app.core.realtime.readBoundedPlainAttachment(it) }
+                    ?: error("Не удалось открыть вложение")
+                try { ru.pubchat.app.core.realtime.PlainMessageAttachment.prepare(ownerUid, peerUid, name, mime, bytes) }
+                finally { bytes.fill(0) }
+            }.onSuccess { attachment -> main.post {
+                if (epoch == messengerEpoch && messengerSubscription === currentSubscription &&
+                    currentSubscription?.activePeerUid == peerUid && currentSubscription?.currentAccountUid == ownerUid) onResult(attachment, null)
+                else onResult(null, "Диалог изменился. Вложение не отправлено.")
+            } }.onFailure { main.post { onResult(null, "Не удалось подготовить файл. Выберите поддерживаемый файл до 2 МиБ.") } }
+        }
+    }
+
+    /** Ordinary attachment only: fresh Account+policy check, then same context and server gate. */
+    internal fun sendPlainPrivateAttachment(ownerUid: String, peerUid: String,
+        attachment: ru.pubchat.app.core.realtime.PlainMessageAttachment, frontId: String,
+        stillCurrent: () -> Boolean, onResult: (Boolean, String?) -> Unit) {
+        if (!attachment.matches(ownerUid, peerUid) || frontId.isBlank()) {
+            onResult(false, "Диалог изменился. Вложение не отправлено."); return
+        }
+        val epoch = messengerEpoch
+        val subscription = messengerSubscription
+        val socket = messengerRealtime
+        executor.execute {
+            runCatching { checkedPlaintextMessenger(peerUid, ownerUid) }
+                .onSuccess { main.post {
+                    if (!stillCurrent() || socket == null || messengerRealtime !== socket || epoch != messengerEpoch || messengerSubscription !== subscription ||
+                        subscription?.activePeerUid != peerUid || subscription?.currentAccountUid != ownerUid || messengerStatus != "connected") {
+                        onResult(false, "Диалог изменился или соединение прервалось. Вложение не отправлено.")
+                    } else {
+                        val queued = socket.sendPlainAttachment(attachment, frontId)
+                        onResult(queued, if (queued) null else "Соединение недоступно. Повторите отправку.")
+                    }
+                } }
+                .onFailure { error -> main.post { onResult(false, messengerEncryptionError(error)) } }
+        }
+    }
+
     /** Recover only identifiers from validated, Keystore-wrapped durable E2EE state. */
     fun recoverEncryptedPendingIds(
         ownerUid: String, peerUid: String,
@@ -1243,8 +1293,11 @@ class AppController(context: Context) {
         }
     }
 
-    private fun checkedPlaintextMessenger(peerUid: String) {
-        val policy = authenticated { api.messengerEncryption(peerUid) }
+    private fun checkedPlaintextMessenger(peerUid: String, expectedOwnerUid: String? = null) {
+        val policy = authenticated {
+            if (expectedOwnerUid != null) check(api.me().accountUid == expectedOwnerUid) { "Аккаунт изменился. Вложение не отправлено." }
+            api.messengerEncryption(peerUid)
+        }
         requirePlaintextMessengerTransport(policy)
     }
 
@@ -1451,16 +1504,8 @@ class AppController(context: Context) {
                     if (cursor.moveToFirst()) name = cursor.getString(0) ?: name
                 }
                 val bytes = resolver.openInputStream(uri)?.use { stream ->
-                    val buffer = ByteArray(2 * 1024 * 1024 + 1)
-                    var used = 0
-                    while (used < buffer.size) {
-                        val count = stream.read(buffer, used, buffer.size - used)
-                        if (count < 0) break
-                        used += count
-                    }
-                    buffer.copyOf(used)
+                    ru.pubchat.app.core.realtime.readBoundedPlainAttachment(stream)
                 } ?: error("Не удалось открыть вложение")
-                require(bytes.size <= 2 * 1024 * 1024) { "Файл слишком большой (до 2 МБ)" }
                 val dataUrl = "data:$mime;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
                 check(realtime?.sendAttachment("", accountUid, displayName, name, mime, bytes.size, dataUrl) == true) {
                     "Разговор сейчас недоступен"

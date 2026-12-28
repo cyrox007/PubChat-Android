@@ -90,6 +90,9 @@ class MessengerRealtimeClient(
             .put("media_metadata", JSONObject())
     )
 
+    internal fun sendPlainAttachment(attachment: PlainMessageAttachment, frontId: String): Boolean =
+        send(attachment.frame(frontId))
+
     fun markRead(messageUid: String): Boolean = send(
         JSONObject()
             .put("action", "mark_message_as_read")
