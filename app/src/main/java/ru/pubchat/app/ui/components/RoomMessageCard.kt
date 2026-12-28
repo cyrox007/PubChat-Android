@@ -190,6 +190,7 @@ internal fun RoomMessageCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (own) {
+                        Spacer(Modifier.width(4.dp))
                         Text(
                             if (message.isRead) "✓✓" else "✓",
                             modifier = Modifier.semantics {

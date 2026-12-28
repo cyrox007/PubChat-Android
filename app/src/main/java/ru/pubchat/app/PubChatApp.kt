@@ -30,6 +30,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Badge
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.platform.LocalDensity
 import ru.pubchat.app.core.DraftMemory
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -2024,10 +2026,22 @@ internal fun RootChatNavigation(section: AppSection, unreadNotices: Int, onSelec
 
 @Composable
 internal fun RootNavLabel(label: String) {
-    // Keep full semantic label even when a very narrow/large-font screen wraps it.
-    Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 2,
-        softWrap = true, overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.semantics { contentDescription = label })
+    // Never break a Russian word mid-label. Keep the full accessible name;
+    // use existing product terminology/short forms only when it does not fit.
+    BoxWithConstraints {
+        val style = MaterialTheme.typography.labelSmall
+        val measurer = rememberTextMeasurer()
+        val available = with(LocalDensity.current) { maxWidth.roundToPx() }
+        val fits = measurer.measure(label, style = style, maxLines = 1, softWrap = false).size.width <= available
+        val visual = if (fits) label else when (label) {
+            "Пространства" -> "Места"
+            "Активность" -> "Актив."
+            "Профиль" -> "Проф."
+            else -> label
+        }
+        Text(visual, style = style, maxLines = 1, softWrap = false,
+            overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { contentDescription = label })
+    }
 }
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -2081,7 +2095,7 @@ internal fun MessengerListContent(dialogs: List<PubChatApi.DialogSummary>, loadi
                 Card(
                     Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClickLabel = "Открыть разговор ${dialog.displayName}") { onOpen(dialog) },
                     shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = if (dialog.unreadCount > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface),
+                    colors = CardDefaults.cardColors(containerColor = if (dialog.unreadCount > 0) MaterialTheme.colorScheme.primaryContainer.copy(alpha = .52f) else MaterialTheme.colorScheme.surface),
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.dp, pressedElevation = 0.dp),
                 ) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2760,14 +2774,14 @@ internal fun MessengerChatContent(
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(dialog?.handle?.let { "@$it" } ?: dialog?.displayName.orEmpty(), Modifier.weight(1f),
                 maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             IconButton(onClick = { onCall(false) }, enabled = dialog != null && connection == "connected",
                 modifier = Modifier.size(48.dp).semantics { contentDescription = "Голосовой звонок" }) {
-                Text("☎", fontSize = 22.sp)
+                Icon(painterResource(R.drawable.ic_audio_call), contentDescription = null, modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
             }
             IconButton(onClick = { onCall(true) }, enabled = dialog != null && connection == "connected",
                 modifier = Modifier.size(48.dp).semantics { contentDescription = "Видеозвонок" }) {
-                Icon(painterResource(R.drawable.ic_video_note), contentDescription = null, modifier = Modifier.size(22.dp))
+                Icon(painterResource(R.drawable.ic_video_note), contentDescription = null, modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
             }
         }
         val transportReady = encryption?.canUseLegacyTransport == true ||
@@ -2822,6 +2836,9 @@ internal fun MessengerChatContent(
             it.senderUid == dialog?.partnerUid && !decryptedE2ee.containsKey(it.uid) }) {
             TextButton(onClick = onRetryE2ee, modifier = Modifier.padding(horizontal = 10.dp)) { Text("Повторить расшифровку E2EE") }
         }
+        Text("E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
+            Modifier.padding(horizontal = 14.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat-history"), state = listState,
             reverseLayout = messages.isNotEmpty(), contentPadding = PaddingValues(8.dp),
@@ -2882,13 +2899,11 @@ internal fun MessengerChatContent(
                 modifier = Modifier.size(48.dp).semantics {
                     contentDescription = "Отправить файл со сквозным шифрованием"
                 },
-            ) { Text("🔒＋", fontSize = 17.sp) }
+            ) { Icon(painterResource(R.drawable.ic_encrypted_attachment), contentDescription = null, modifier = Modifier.size(24.dp)) }
             Box(Modifier.weight(1f)) { Composer(draft, onDraft, sendEnabled, onSend, disabledHint =
                 if (sending) "Отправка…" else if (connection != "connected") "Соединение…" else "Отправка недоступна") }
         }
-        Text("E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
-            Modifier.padding(horizontal = 14.dp), style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+
       }
     }
 }

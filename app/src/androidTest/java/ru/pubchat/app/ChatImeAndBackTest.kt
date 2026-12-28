@@ -128,14 +128,14 @@ class ChatImeAndBackTest {
         val names = listOf("Пространства", "Люди", "Чаты", "Активность", "Профиль")
         val minTouch = compose.activity.resources.displayMetrics.density * 48 - 2
         for (name in names) {
-            val node = compose.onNode(hasText(name) and hasClickAction())
+            val node = compose.onNode(hasContentDescription(name) and hasClickAction())
             node.assertIsDisplayed()
             val bounds = node.fetchSemanticsNode().boundsInRoot
             assertTrue("Navigation target $name: $bounds", bounds.width >= minTouch && bounds.height >= minTouch)
         }
-        compose.onNode(hasText("Люди") and hasClickAction()).performClick()
+        compose.onNode(hasContentDescription("Люди") and hasClickAction()).performClick()
         compose.runOnIdle { assertEquals(AppSection.PEOPLE, selected) }
-        compose.onNode(hasText("Чаты") and hasClickAction()).performClick()
+        compose.onNode(hasContentDescription("Чаты") and hasClickAction()).performClick()
         compose.runOnIdle { assertEquals(AppSection.MESSENGER, selected) }
         compose.onNodeWithText("Анна — тест").assertIsDisplayed()
         compose.onNodeWithText("Дмитрий — тест").assertIsDisplayed()
