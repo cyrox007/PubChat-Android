@@ -2909,10 +2909,12 @@ private fun Composer(
             onValueChange = onDraft,
             modifier = Modifier.weight(1f).testTag("chat-composer-input").clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surface)
                 .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
-                .heightIn(min = 48.dp, max = 136.dp).padding(horizontal = 14.dp, vertical = 13.dp),
+                .heightIn(min = 48.dp, max = 136.dp),
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 16.sp),
             decorationBox = { field ->
-                Box {
+                // Keep the padding inside BasicTextField's decoration so its
+                // entire 48dp surface is the real focus/touch target.
+                Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp)) {
                     if (draft.isEmpty()) Text(if (enabled) "Сообщение…" else "Соединение…",
                         fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     field()

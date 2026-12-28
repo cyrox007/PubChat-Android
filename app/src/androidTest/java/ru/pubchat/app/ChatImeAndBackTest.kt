@@ -1,6 +1,9 @@
 package ru.pubchat.app
 
 import android.graphics.Bitmap
+import android.content.ContentValues
+import android.os.Build
+import android.provider.MediaStore
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
@@ -52,10 +55,38 @@ class ChatImeAndBackTest {
 
     private fun screenshot(name: String) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val file = File(instrumentation.targetContext.getExternalFilesDir("ui-qa"), "$name.png")
+        val context = instrumentation.targetContext
         val bitmap = instrumentation.uiAutomation.takeScreenshot()
-        file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        bitmap.recycle()
+        try {
+            // Public MediaStore path on the disposable emulator survives AGP
+            // uninstalling the test package. No storage permission or real
+            // device data is involved.
+            if (Build.VERSION.SDK_INT >= 29) {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, "$name.png")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PubChat-CI")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values))
+                try {
+                    requireNotNull(resolver.openOutputStream(uri)).use {
+                        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                    val published = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                    resolver.update(uri, published, null, null)
+                } catch (failure: Throwable) {
+                    resolver.delete(uri, null, null)
+                    throw failure
+                }
+            } else {
+                val file = File(context.getExternalFilesDir("ui-qa"), "$name.png")
+                file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            }
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test fun space320RealImeAndBack() = exercise(AppSection.SPACE, 320)
@@ -143,7 +174,10 @@ class ChatImeAndBackTest {
         val sendBounds = compose.onNodeWithContentDescription("Отправить сообщение").fetchSemanticsNode().boundsInRoot
         assertTrue("Composer behind IME: $composerBounds, imeTop=$imeTop", composerBounds.bottom <= imeTop + 2)
         assertTrue("Send control behind IME: $sendBounds, imeTop=$imeTop", sendBounds.bottom <= imeTop + 2)
-        assertTrue("Composer touch height", composerBounds.height >= 48 * compose.activity.resources.displayMetrics.density - 2)
+        screenshot("$kind-$width-ime-geometry")
+        val minTouch = 48 * compose.activity.resources.displayMetrics.density - 2
+        assertTrue("Composer touch height: ${composerBounds.height}px, required ${minTouch}px", composerBounds.height >= minTouch)
+        assertTrue("Send touch height: ${sendBounds.height}px, required ${minTouch}px", sendBounds.height >= minTouch)
         compose.runOnIdle { messages = messages + message(26) }
         compose.onNodeWithText("Проверка сообщения 26").assertIsDisplayed()
         screenshot("$kind-$width-ime")
