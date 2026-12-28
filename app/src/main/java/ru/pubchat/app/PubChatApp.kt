@@ -22,6 +22,15 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Badge
+import androidx.compose.ui.text.style.TextOverflow
+import ru.pubchat.app.core.DraftMemory
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -512,7 +521,8 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var messages by remember { mutableStateOf<List<PubChatApi.ChatMessage>>(emptyList()) }
     var connection by remember { mutableStateOf("idle") }
     var chatError by remember { mutableStateOf<String?>(null) }
-    var draft by remember { mutableStateOf("") }
+    val roomDrafts = remember(state.accountUid, state.handle) { DraftMemory(mutableStateMapOf()) }
+    var draft by roomDrafts.forTarget { activeSpace?.uid }
 
     var dialogs by remember { mutableStateOf<List<PubChatApi.DialogSummary>>(emptyList()) }
     var dialogsLoading by remember { mutableStateOf(false) }
@@ -523,7 +533,11 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var e2eeDecrypted by remember { mutableStateOf<Map<String, Map<String, E2eeInboundPayload>>>(emptyMap()) }
     var e2eeReceiveError by remember { mutableStateOf<String?>(null) }
     var onlineStatuses by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
-    var dmDraft by remember { mutableStateOf("") }
+    val messengerDrafts = remember(state.accountUid, state.handle) { DraftMemory(mutableStateMapOf()) }
+    var dmDraft by messengerDrafts.forTarget { activeDialog?.partnerUid }
+    var dialogQuery by remember(state.accountUid, state.handle) { mutableStateOf("") }
+    var unreadDialogOnly by remember(state.accountUid, state.handle) { mutableStateOf(false) }
+    val dialogListState = rememberLazyListState()
     var dmSending by remember { mutableStateOf(false) }
     var dmPending by remember { mutableStateOf<PendingMessengerSend?>(null) }
     var durableE2eePending by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -984,7 +998,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         dialogs = dialogs.map { if (it.partnerUid == dialog.partnerUid) it.copy(unreadCount = 0) else it }
         selectedMessageUid = null
         actionMode = null
-        dmDraft = ""
+        // Draft text is scoped to this peer; do not discard it when reopening.
         dmPending = null
         dmSending = false
         durableE2eePending = emptyList()
@@ -1269,7 +1283,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     )
                     when (section) {
-                        AppSection.SPACE -> Text("● ${connectionLabel(connection)}", fontSize = 10.sp, color = if (connection == "connected") MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
+                        AppSection.SPACE -> Text("● ${connectionLabel(connection)}", style = MaterialTheme.typography.bodySmall, color = if (connection == "connected") MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
                         AppSection.MESSENGER, AppSection.MESSENGER_CHAT -> Text(connectionLabel(messengerConnection), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         else -> Text("@${state.handle}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -1288,32 +1302,15 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         },
         bottomBar = {
             if (section !in listOf(AppSection.SPACE, AppSection.PERSON, AppSection.MESSENGER_CHAT)) {
-                NavigationBar( containerColor = MaterialTheme.colorScheme.surface) {
-                    NavigationBarItem(selected = section == AppSection.SPACES,
-                        onClick = { controller.closeMessenger(); section = AppSection.SPACES },
-                        icon = { Icon(painterResource(R.drawable.ic_spaces), contentDescription = null, modifier = Modifier.size(23.dp)) }, label = { Text("Пространства", fontSize = 10.sp, maxLines = 1, softWrap = false) })
-                    NavigationBarItem(selected = section == AppSection.PEOPLE || section == AppSection.FRIENDSHIPS,
-                        onClick = { controller.closeMessenger(); section = AppSection.PEOPLE; loadPeople(); loadAvailability() },
-                        icon = { Icon(painterResource(R.drawable.ic_people), contentDescription = null, modifier = Modifier.size(23.dp)) }, label = { Text("Люди", fontSize = 10.sp, maxLines = 1, softWrap = false) })
-                    NavigationBarItem(selected = section == AppSection.MESSENGER,
-                        onClick = { section = AppSection.MESSENGER; loadDialogsAndConnect() },
-                        icon = { Icon(painterResource(R.drawable.ic_messages), contentDescription = null, modifier = Modifier.size(23.dp)) }, label = { Text("Чаты", fontSize = 10.sp, maxLines = 1, softWrap = false) })
-                    NavigationBarItem(selected = section == AppSection.NOTIFICATIONS,
-                        onClick = { controller.closeMessenger(); section = AppSection.NOTIFICATIONS; loadNotices() },
-                        icon = {
-                            androidx.compose.material3.BadgedBox(badge = {
-                                val unread = notices.count { !it.read }
-                                if (unread > 0) androidx.compose.material3.Badge {
-                                    Text(if (unread > 99) "99+" else unread.toString())
-                                }
-                            }) {
-                                Icon(painterResource(R.drawable.ic_notifications), contentDescription = null,
-                                    modifier = Modifier.size(23.dp))
-                            }
-                        }, label = { Text("Активность", fontSize = 10.sp, maxLines = 1, softWrap = false) })
-                    NavigationBarItem(selected = section == AppSection.PROFILE,
-                        onClick = { controller.closeMessenger(); section = AppSection.PROFILE },
-                        icon = { Icon(painterResource(R.drawable.ic_profile), contentDescription = null, modifier = Modifier.size(23.dp)) }, label = { Text("Профиль", fontSize = 10.sp, maxLines = 1, softWrap = false) })
+                RootChatNavigation(section, notices.count { !it.read }) { destination ->
+                    when (destination) {
+                        AppSection.SPACES -> { controller.closeMessenger(); section = AppSection.SPACES }
+                        AppSection.PEOPLE -> { controller.closeMessenger(); section = AppSection.PEOPLE; loadPeople(); loadAvailability() }
+                        AppSection.MESSENGER -> { section = AppSection.MESSENGER; loadDialogsAndConnect() }
+                        AppSection.NOTIFICATIONS -> { controller.closeMessenger(); section = AppSection.NOTIFICATIONS; loadNotices() }
+                        AppSection.PROFILE -> { controller.closeMessenger(); section = AppSection.PROFILE }
+                        else -> Unit
+                    }
                 }
             }
         },
@@ -1376,7 +1373,9 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     },
                     onAction = ::friendshipAction,
                 )
-                AppSection.MESSENGER -> MessengerListContent(dialogs, dialogsLoading, messengerError, onlineStatuses, ::openDialog) { loadDialogsAndConnect() }
+                AppSection.MESSENGER -> MessengerListContent(dialogs, dialogsLoading, messengerError, onlineStatuses,
+                    query = dialogQuery, onQuery = { dialogQuery = it }, unreadOnly = unreadDialogOnly,
+                    onUnreadOnly = { unreadDialogOnly = it }, listState = dialogListState, onOpen = ::openDialog, onReload = { loadDialogsAndConnect() })
                 AppSection.NOTIFICATIONS -> NotificationContent(
                     notices = notices,
                     loading = noticesLoading,
@@ -2006,8 +2005,48 @@ private fun PeopleContent(
 }
 
 @Composable
-private fun MessengerListContent(dialogs: List<PubChatApi.DialogSummary>, loading: Boolean, error: String?, online: Map<String, Boolean>, onOpen: (PubChatApi.DialogSummary) -> Unit, onReload: () -> Unit) {
+internal fun RootChatNavigation(section: AppSection, unreadNotices: Int, onSelect: (AppSection) -> Unit) {
+    NavigationBar(containerColor = MaterialTheme.colorScheme.surface, modifier = Modifier.testTag("root-chat-nav")) {
+        NavigationBarItem(selected = section == AppSection.SPACES, onClick = { onSelect(AppSection.SPACES) },
+            icon = { Icon(painterResource(R.drawable.ic_spaces), contentDescription = null, modifier = Modifier.size(23.dp)) }, label = { RootNavLabel("Пространства") })
+        NavigationBarItem(selected = section == AppSection.PEOPLE || section == AppSection.FRIENDSHIPS,
+            onClick = { onSelect(AppSection.PEOPLE) }, icon = { Icon(painterResource(R.drawable.ic_people), contentDescription = null, modifier = Modifier.size(23.dp)) }, label = { RootNavLabel("Люди") })
+        NavigationBarItem(selected = section == AppSection.MESSENGER, onClick = { onSelect(AppSection.MESSENGER) },
+            icon = { Icon(painterResource(R.drawable.ic_messages), contentDescription = null, modifier = Modifier.size(23.dp)) }, label = { RootNavLabel("Чаты") })
+        NavigationBarItem(selected = section == AppSection.NOTIFICATIONS, onClick = { onSelect(AppSection.NOTIFICATIONS) },
+            icon = { androidx.compose.material3.BadgedBox(badge = {
+                if (unreadNotices > 0) Badge { Text(if (unreadNotices > 99) "99+" else unreadNotices.toString()) }
+            }) { Icon(painterResource(R.drawable.ic_notifications), contentDescription = null, modifier = Modifier.size(23.dp)) } }, label = { RootNavLabel("Активность") })
+        NavigationBarItem(selected = section == AppSection.PROFILE, onClick = { onSelect(AppSection.PROFILE) },
+            icon = { Icon(painterResource(R.drawable.ic_profile), contentDescription = null, modifier = Modifier.size(23.dp)) }, label = { RootNavLabel("Профиль") })
+    }
+}
+
+@Composable
+internal fun RootNavLabel(label: String) {
+    // Keep full semantic label even when a very narrow/large-font screen wraps it.
+    Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 2,
+        softWrap = true, overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.semantics { contentDescription = label })
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+internal fun MessengerListContent(dialogs: List<PubChatApi.DialogSummary>, loading: Boolean, error: String?, online: Map<String, Boolean>,
+    query: String, onQuery: (String) -> Unit, unreadOnly: Boolean, onUnreadOnly: (Boolean) -> Unit,
+    listState: LazyListState, onOpen: (PubChatApi.DialogSummary) -> Unit, onReload: () -> Unit) {
+    val filtered = dialogs.filter { dialog ->
+        (!unreadOnly || dialog.unreadCount > 0) && (query.isBlank() ||
+            dialog.displayName.contains(query.trim(), ignoreCase = true) || dialog.handle.orEmpty().contains(query.trim(), ignoreCase = true))
+    }
     Column(Modifier.fillMaxSize()) {
+        OutlinedTextField(query, onQuery, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            singleLine = true, placeholder = { Text("Поиск по чатам") },
+            label = { Text("Поиск по чатам") }, shape = RoundedCornerShape(14.dp))
+        androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = !unreadOnly, onClick = { onUnreadOnly(false) }, label = { Text("Все") }, modifier = Modifier.heightIn(min = 48.dp))
+            FilterChip(selected = unreadOnly, onClick = { onUnreadOnly(true) }, label = { Text("Непрочитанные") }, modifier = Modifier.heightIn(min = 48.dp))
+        }
         if (loading && dialogs.isNotEmpty()) {
             androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
         }
@@ -2028,32 +2067,34 @@ private fun MessengerListContent(dialogs: List<PubChatApi.DialogSummary>, loadin
             }
         }
         if (loading && dialogs.isEmpty()) PubChatListSkeleton()
-        else LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        else LazyColumn(state = listState, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (filtered.isEmpty() && dialogs.isNotEmpty()) item {
+                PubChatEmptyState(title = if (query.isNotBlank()) "Ничего не найдено" else "Нет непрочитанных разговоров", explanation = "Уточните поиск или выберите все чаты.")
+            }
             if (dialogs.isEmpty() && error == null && !loading) item {
                 PubChatEmptyState(
                     title = "Здесь пока нет сообщений",
                     explanation = "Найдите интересного человека, чтобы начать общение.",
                 )
             }
-            items(dialogs, key = PubChatApi.DialogSummary::partnerUid) { dialog ->
+            items(filtered, key = PubChatApi.DialogSummary::partnerUid) { dialog ->
                 Card(
-                    Modifier.fillMaxWidth().clickable { onOpen(dialog) },
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp, pressedElevation = 1.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f)),
+                    Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClickLabel = "Открыть разговор ${dialog.displayName}") { onOpen(dialog) },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = if (dialog.unreadCount > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp, pressedElevation = 0.dp),
                 ) {
-                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         ru.pubchat.app.ui.components.UserAvatar(dialog.displayName, dialog.avatar)
                         Column(Modifier.weight(1f)) {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(dialog.displayName, fontWeight = FontWeight.SemiBold)
-                                if (online[dialog.partnerUid] == true) Text("●", color = MaterialTheme.colorScheme.primary)
+                                Text(dialog.displayName, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                if (online[dialog.partnerUid] == true) Text("●", color = MaterialTheme.colorScheme.primary, modifier = Modifier.semantics { contentDescription = "В сети" })
                             }
                             dialog.handle?.let { Text("@$it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                            Text(dialog.lastMessage ?: "Начните разговор", maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(dialog.lastMessage ?: "Начните разговор", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        if (dialog.unreadCount > 0) Text(dialog.unreadCount.coerceAtMost(99).toString(), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                        if (dialog.unreadCount > 0) Badge(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.semantics { contentDescription = "Непрочитанных: ${dialog.unreadCount}" }) { Text(if (dialog.unreadCount > 99) "99+" else dialog.unreadCount.toString()) }
                     }
                 }
             }
@@ -2713,8 +2754,10 @@ internal fun MessengerChatContent(
             }
         }
     }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+      val privacyHeight = (maxHeight * .35f).coerceIn(44.dp, 190.dp)
+      Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(dialog?.handle?.let { "@$it" } ?: dialog?.displayName.orEmpty(), Modifier.weight(1f),
                 maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -2733,6 +2776,7 @@ internal fun MessengerChatContent(
                 encryption?.cryptoReady == true)
         val sendEnabled = connection == "connected" && transportReady &&
             !encryptionLoading && !sending && encryptionError == null
+        Column(Modifier.fillMaxWidth().heightIn(max = privacyHeight).verticalScroll(rememberScrollState()).background(MaterialTheme.colorScheme.surface).testTag("dm-privacy-panel")) {
         Text(
             if (encryptionLoading) "Проверяем политику шифрования. Отправка приостановлена."
             else encryptionError ?: encryption?.explanation
@@ -2777,6 +2821,7 @@ internal fun MessengerChatContent(
         if (messages.any { it.contentType == "e2ee" &&
             it.senderUid == dialog?.partnerUid && !decryptedE2ee.containsKey(it.uid) }) {
             TextButton(onClick = onRetryE2ee, modifier = Modifier.padding(horizontal = 10.dp)) { Text("Повторить расшифровку E2EE") }
+        }
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat-history"), state = listState,
             reverseLayout = messages.isNotEmpty(), contentPadding = PaddingValues(8.dp),
@@ -2830,7 +2875,7 @@ internal fun MessengerChatContent(
         ) { uri ->
             if (uri != null) onEncryptedAttach(uri)
         }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface), verticalAlignment = Alignment.Bottom) {
             IconButton(
                 onClick = { encryptedPicker.launch("*/*") },
                 enabled = encryptedReady,
@@ -2838,11 +2883,13 @@ internal fun MessengerChatContent(
                     contentDescription = "Отправить файл со сквозным шифрованием"
                 },
             ) { Text("🔒＋", fontSize = 17.sp) }
-            Box(Modifier.weight(1f)) { Composer(draft, onDraft, sendEnabled, onSend) }
+            Box(Modifier.weight(1f)) { Composer(draft, onDraft, sendEnabled, onSend, disabledHint =
+                if (sending) "Отправка…" else if (connection != "connected") "Соединение…" else "Отправка недоступна") }
         }
         Text("E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
             Modifier.padding(horizontal = 14.dp), style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
+      }
     }
 }
 
@@ -2921,7 +2968,7 @@ private fun MessageCard(message: PubChatApi.ChatMessage, own: Boolean, onClick: 
 @Composable
 private fun Composer(
     draft: String, onDraft: (String) -> Unit, enabled: Boolean,
-    onSend: () -> Unit, padded: Boolean = true, onVoiceTap: (() -> Unit)? = null,
+    onSend: () -> Unit, padded: Boolean = true, onVoiceTap: (() -> Unit)? = null, disabledHint: String = "Соединение…",
 ) {
     val voiceMode = onVoiceTap != null && draft.isBlank()
     Row(Modifier.fillMaxWidth().then(if (padded) Modifier.padding(horizontal = 8.dp, vertical = 8.dp) else Modifier),
@@ -2937,7 +2984,7 @@ private fun Composer(
                 // Keep the padding inside BasicTextField's decoration so its
                 // entire 48dp surface is the real focus/touch target.
                 Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp)) {
-                    if (draft.isEmpty()) Text(if (enabled) "Сообщение…" else "Соединение…",
+                    if (draft.isEmpty()) Text(if (enabled) "Сообщение…" else disabledHint,
                         fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     field()
                 }

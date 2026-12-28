@@ -92,10 +92,10 @@ internal fun RoomMessageCard(
                 bottomStart = if (own) 16.dp else 5.dp,
                 bottomEnd = if (own) 5.dp else 16.dp,
             ),
-            color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+            color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
             contentColor = MaterialTheme.colorScheme.onSurface,
-            tonalElevation = 1.dp,
-            shadowElevation = 1.dp,
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
         ) {
             Column(
                 Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -174,8 +174,8 @@ internal fun RoomMessageCard(
                     if (message.content.isNotBlank() &&
                         message.attachments.none { it.url == message.content }) {
                         Text(message.content,
-                            style = MaterialTheme.typography.bodyMedium,
-                            lineHeight = 20.sp,
+                            style = MaterialTheme.typography.bodyLarge,
+                            lineHeight = 22.sp,
                         )
                     }
                 }

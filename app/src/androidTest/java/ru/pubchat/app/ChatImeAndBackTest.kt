@@ -93,6 +93,60 @@ class ChatImeAndBackTest {
     @Test fun space390RealImeAndBack() = exercise(AppSection.SPACE, 390)
     @Test fun messenger320RealImeAndBack() = exercise(AppSection.MESSENGER_CHAT, 320)
     @Test fun messenger390RealImeAndBack() = exercise(AppSection.MESSENGER_CHAT, 390)
+    @Test fun space360RealImeAndBack() = exercise(AppSection.SPACE, 360)
+    @Test fun messenger412RealImeAndBack() = exercise(AppSection.MESSENGER_CHAT, 412)
+
+    @Test fun listAndNavigation360() = exerciseListAndNavigation(360, 1f)
+    @Test fun listAndNavigation412LargeText() = exerciseListAndNavigation(412, 1.3f)
+
+    private fun exerciseListAndNavigation(width: Int, fontScale: Float) {
+        val dialogs = listOf(
+            PubChatApi.DialogSummary("fixture-a", "Анна — тест", "anna", null, "Макеты готовы", null, 2),
+            PubChatApi.DialogSummary("fixture-b", "Дмитрий — тест", "dmitry", null, "Спасибо", null, 0),
+        )
+        var selected by mutableStateOf(AppSection.MESSENGER)
+        var opened by mutableStateOf<String?>(null)
+        compose.setContent {
+            PubChatTheme(darkTheme = false) {
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density.density, fontScale)) {
+                    var query by remember { mutableStateOf("") }
+                    var unread by remember { mutableStateOf(false) }
+                    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Scaffold(Modifier.width(width.dp).fillMaxHeight(),
+                            bottomBar = { RootChatNavigation(selected, 2) { selected = it } }) { padding ->
+                            Box(Modifier.chatViewportInsets(padding).pubChatBackdrop()) {
+                                MessengerListContent(dialogs, false, null, emptyMap(), query, { query = it }, unread, { unread = it }, listState,
+                                    onOpen = { opened = it.partnerUid }, onReload = {})
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val names = listOf("Пространства", "Люди", "Чаты", "Активность", "Профиль")
+        val minTouch = compose.activity.resources.displayMetrics.density * 48 - 2
+        for (name in names) {
+            val node = compose.onNode(hasText(name) and hasClickAction())
+            node.assertIsDisplayed()
+            val bounds = node.fetchSemanticsNode().boundsInRoot
+            assertTrue("Navigation target $name: $bounds", bounds.width >= minTouch && bounds.height >= minTouch)
+        }
+        compose.onNode(hasText("Люди") and hasClickAction()).performClick()
+        compose.runOnIdle { assertEquals(AppSection.PEOPLE, selected) }
+        compose.onNode(hasText("Чаты") and hasClickAction()).performClick()
+        compose.runOnIdle { assertEquals(AppSection.MESSENGER, selected) }
+        compose.onNodeWithText("Анна — тест").assertIsDisplayed()
+        compose.onNodeWithText("Дмитрий — тест").assertIsDisplayed()
+        screenshot("ux-list-$width-font-$fontScale")
+        compose.onNodeWithText("Непрочитанные").performClick()
+        compose.onNodeWithText("Анна — тест").assertIsDisplayed()
+        compose.onNodeWithText("Дмитрий — тест").assertDoesNotExist()
+        compose.onNodeWithText("Все", substring = false).performClick()
+        compose.onNodeWithText("Дмитрий — тест").performClick()
+        compose.runOnIdle { assertEquals("fixture-b", opened) }
+    }
 
     private fun exercise(initialSection: AppSection, width: Int) {
         compose.activityRule.scenario.onActivity {
