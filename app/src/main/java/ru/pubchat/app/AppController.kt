@@ -225,6 +225,7 @@ class AppController(context: Context) {
                 hasCredentials = { !session.accessToken().isNullOrBlank() || !session.refreshCookie().isNullOrBlank() },
                 loadIdentity = { authenticated { api.me() } },
                 identityRejected = { it is PubChatApi.ApiFailure && SessionBootstrap.identityRejected(it.code, it.message) },
+                clearRejectedSession = { if (!closed) session.clearSession() },
                 loadSpaces = { authenticated { api.spaces() } },
             )
             if (closed) return@execute
@@ -232,9 +233,8 @@ class AppController(context: Context) {
                 SessionBootstrap.Result.Missing -> main.post {
                     if (!closed) onState(AppState.SignedOut())
                 }
-                SessionBootstrap.Result.Rejected -> {
-                    session.clearSession()
-                    main.post { if (!closed) onState(AppState.SignedOut("Сессия истекла. Войдите снова.")) }
+                SessionBootstrap.Result.Rejected -> main.post {
+                    if (!closed) onState(AppState.SignedOut("Сессия истекла. Войдите снова."))
                 }
                 SessionBootstrap.Result.Unavailable -> main.post {
                     if (!closed) onState(AppState.Recovering)
