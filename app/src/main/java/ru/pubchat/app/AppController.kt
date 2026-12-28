@@ -37,6 +37,7 @@ import ru.pubchat.app.core.realtime.MessengerRealtimeClient
 import ru.pubchat.app.core.realtime.SpaceRealtimeClient
 import ru.pubchat.app.core.realtime.RealtimeRetryPolicy
 import ru.pubchat.app.core.session.SessionStore
+import ru.pubchat.app.core.session.SessionBootstrap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.ArrayBlockingQueue
@@ -45,6 +46,7 @@ import java.util.concurrent.TimeUnit
 
 sealed interface AppState {
     data object Booting : AppState
+    data object Recovering : AppState
     data class SignedOut(val error: String? = null) : AppState
     data class SignedIn(
         val accountUid: String,
@@ -64,6 +66,7 @@ sealed interface AppState {
 class AppController(context: Context) {
     private val appContext = context.applicationContext
     private val session = SessionStore(appContext)
+    @Volatile private var closed = false
     private val cryptoDeviceStore = CryptoDeviceStore(appContext)
     private val e2eeSessionStore = E2eeSessionStore(appContext)
     private val peerDirectoryTrustStore = PeerDirectoryTrustStore(appContext)
@@ -217,19 +220,32 @@ class AppController(context: Context) {
     }
 
     fun bootstrap(onState: (AppState) -> Unit) {
-        if (session.accessToken().isNullOrBlank()) {
-            onState(AppState.SignedOut())
-            return
-        }
         executor.execute {
-            runCatching {
-                val identity = authenticated { api.me() }
-                identity to authenticated { api.spaces() }
-            }.onSuccess { (identity, spaces) -> main.post { FcmRegistration.register(appContext); onState(identity.toSignedIn(spaces)) } }
-                .onFailure {
-                    session.clearSession()
-                    main.post { onState(AppState.SignedOut()) }
+            val result = SessionBootstrap.restore(
+                hasCredentials = { !session.accessToken().isNullOrBlank() || !session.refreshCookie().isNullOrBlank() },
+                loadIdentity = { authenticated { api.me() } },
+                identityRejected = { it is PubChatApi.ApiFailure && it.code == 401 },
+                loadSpaces = { authenticated { api.spaces() } },
+            )
+            if (closed) return@execute
+            when (result) {
+                SessionBootstrap.Result.Missing -> main.post {
+                    if (!closed) onState(AppState.SignedOut())
                 }
+                SessionBootstrap.Result.Rejected -> {
+                    session.clearSession()
+                    main.post { if (!closed) onState(AppState.SignedOut("Сессия истекла. Войдите снова.")) }
+                }
+                SessionBootstrap.Result.Unavailable -> main.post {
+                    if (!closed) onState(AppState.Recovering)
+                }
+                is SessionBootstrap.Result.Ready -> main.post {
+                    if (!closed) {
+                        FcmRegistration.register(appContext)
+                        onState(result.identity.toSignedIn(result.spaces))
+                    }
+                }
+            }
         }
     }
 
@@ -1743,6 +1759,7 @@ class AppController(context: Context) {
     }
 
     fun close() {
+        closed = true
         closeSpace()
         closeMessenger()
         disconnectCalls()
