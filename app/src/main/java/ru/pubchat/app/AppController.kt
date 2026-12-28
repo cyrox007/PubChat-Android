@@ -224,7 +224,7 @@ class AppController(context: Context) {
             val result = SessionBootstrap.restore(
                 hasCredentials = { !session.accessToken().isNullOrBlank() || !session.refreshCookie().isNullOrBlank() },
                 loadIdentity = { authenticated { api.me() } },
-                identityRejected = { it is PubChatApi.ApiFailure && it.code == 401 },
+                identityRejected = { it is PubChatApi.ApiFailure && SessionBootstrap.identityRejected(it.code, it.message) },
                 loadSpaces = { authenticated { api.spaces() } },
             )
             if (closed) return@execute
