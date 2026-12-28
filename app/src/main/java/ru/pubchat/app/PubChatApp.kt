@@ -138,6 +138,16 @@ fun PubChatApp(controller: AppController, deepLink: PubChatDeepLink? = null, onD
 
     when (val current = state) {
         AppState.Booting -> LoadingScreen()
+        AppState.Recovering -> LoadingScreen(
+            retry = {
+                state = AppState.Booting
+                controller.bootstrap { state = it }
+            },
+            exit = {
+                state = AppState.Booting
+                controller.logout { state = it }
+            },
+        )
         is AppState.SignedOut -> AuthScreen(
             controller = controller,
             error = current.error,
@@ -149,7 +159,7 @@ fun PubChatApp(controller: AppController, deepLink: PubChatDeepLink? = null, onD
 }
 
 @Composable
-private fun LoadingScreen() {
+private fun LoadingScreen(retry: (() -> Unit)? = null, exit: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     Box(
         Modifier.fillMaxSize().background(
@@ -170,8 +180,20 @@ private fun LoadingScreen() {
             }
             Text("PubChat", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.ExtraBold)
             Text("Люди. Сообщества. Больше возможностей.", color = colors.onSurfaceVariant)
-            CircularProgressIndicator(modifier = Modifier.size(30.dp), strokeWidth = 3.dp)
-            Text("Восстанавливаем сеанс…", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            if (retry == null) {
+                CircularProgressIndicator(modifier = Modifier.size(30.dp), strokeWidth = 3.dp)
+                Text("Восстанавливаем сеанс…", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            } else {
+                Text(
+                    "Не удалось восстановить сеанс. Проверьте подключение и повторите попытку. Вход сохранён.",
+                    modifier = Modifier.padding(horizontal = 24.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    color = colors.onSurfaceVariant,
+                )
+                Button(onClick = retry) { Text("Повторить") }
+                if (exit != null) TextButton(onClick = exit) { Text("Выйти из аккаунта") }
+            }
         }
     }
 }
