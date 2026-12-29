@@ -554,6 +554,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var messengerError by remember { mutableStateOf<String?>(null) }
     var messengerConnection by remember { mutableStateOf("idle") }
     var activeDialog by remember { mutableStateOf<PubChatApi.DialogSummary?>(null) }
+    var dmPrivacyExpanded by remember(activeDialog?.partnerUid) { mutableStateOf(false) }
     var conversations by remember { mutableStateOf<Map<String, List<PubChatApi.ChatMessage>>>(emptyMap()) }
     var e2eeDecrypted by remember { mutableStateOf<Map<String, Map<String, E2eeInboundPayload>>>(emptyMap()) }
     var e2eeReceiveError by remember { mutableStateOf<String?>(null) }
@@ -1377,6 +1378,10 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     activeDialog?.partnerUid?.let { startOutgoingCall(it, video) }
                 }) else null,
                 callsEnabled = activeDialog != null && messengerConnection == "connected",
+                privacy = if (section == AppSection.MESSENGER_CHAT)
+                    messengerPrivacyHeader(dmEncryption, dmEncryptionLoading, dmEncryptionError) else null,
+                privacyExpanded = dmPrivacyExpanded,
+                onPrivacyToggle = if (section == AppSection.MESSENGER_CHAT) ({ dmPrivacyExpanded = !dmPrivacyExpanded }) else null,
             )
         },
         bottomBar = {
@@ -1562,6 +1567,8 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     encryption = dmEncryption,
                     encryptionLoading = dmEncryptionLoading,
                     encryptionError = dmEncryptionError,
+                    privacyExpanded = dmPrivacyExpanded,
+                    onClosePrivacy = { dmPrivacyExpanded = false },
                     sending = dmSending,
                     onEncryptionRetry = { activeDialog?.partnerUid?.let(::checkMessengerEncryption) },
                     directoryStatus = dmDirectoryMessage,
@@ -2047,18 +2054,33 @@ private fun PeopleContent(
     }
 }
 
+internal data class MessengerPrivacyHeader(val label: String, val warning: Boolean)
+
+internal fun messengerPrivacyHeader(encryption: MessengerEncryptionStatus?, loading: Boolean, error: String?): MessengerPrivacyHeader =
+    when {
+        loading -> MessengerPrivacyHeader("Проверка E2EE", true)
+        error != null || encryption == null -> MessengerPrivacyHeader("Режим неизвестен", true)
+        encryption.canUseLegacyTransport -> MessengerPrivacyHeader("Без E2EE", false)
+        encryption.effectiveMode == ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE &&
+            encryption.cryptoReady -> MessengerPrivacyHeader("E2EE", false)
+        else -> MessengerPrivacyHeader("E2EE не готово", true)
+    }
+
 @Composable
 internal fun PubChatSectionHeader(
     title: String, subtitle: String, connected: Boolean = false,
     backLabel: String = "Назад", onBack: (() -> Unit)? = null,
     showInfo: Boolean = false, onInfo: (() -> Unit)? = null, onLogout: (() -> Unit)? = null,
     onCall: ((Boolean) -> Unit)? = null, callsEnabled: Boolean = false,
+    privacy: MessengerPrivacyHeader? = null, privacyExpanded: Boolean = false,
+    onPrivacyToggle: (() -> Unit)? = null,
 ) {
     Row(
         // The semantic/test bounds include the full chrome, not just its
         // inner row after status and content padding.
         Modifier.fillMaxWidth().testTag("pubchat-section-header").statusBarsPadding()
-            .background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp, vertical = 3.dp),
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 8.dp, vertical = if (onCall != null || showInfo) 0.dp else 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -2066,10 +2088,33 @@ internal fun PubChatSectionHeader(
             Icon(painterResource(R.drawable.ic_back_arrow), contentDescription = null, modifier = Modifier.size(24.dp))
         }
         Column(Modifier.weight(1f).padding(horizontal = if (onBack != null) 2.dp else 4.dp)
-            .let { if (onInfo != null) it.clickable(onClick = onInfo) else it }) {
+            .let {
+                if (privacy != null && onPrivacyToggle != null) it.heightIn(min = 48.dp)
+                    .testTag("dm-privacy-toggle").clickable(
+                        role = androidx.compose.ui.semantics.Role.Button,
+                        onClickLabel = if (privacyExpanded) "Свернуть сведения о шифровании" else "Подробнее о шифровании",
+                        onClick = onPrivacyToggle,
+                    ).semantics {
+                        // Connection and handle remain accessible even where the
+                        // compact visual status and title have limited width.
+                        contentDescription = "$title, $subtitle, ${privacy.label}, " +
+                            if (privacyExpanded) "сведения раскрыты" else "сведения свёрнуты"
+                    }
+                else if (onInfo != null) it.clickable(onClick = onInfo) else it
+            }, verticalArrangement = Arrangement.Center) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            if (privacy != null && onPrivacyToggle != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(
+                        if (connected) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant))
+                    Text(privacy.label, Modifier.weight(1f, fill = false).testTag("dm-privacy-status"),
+                        style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = if (privacy.warning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(if (privacyExpanded) "▴" else "▾", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary)
+                }
+            } else Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = if (connected) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (showInfo) IconButton(onClick = { onInfo?.invoke() }, enabled = onInfo != null,
@@ -2588,7 +2633,7 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
         }
         Row(
             Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = 8.dp, vertical = 2.dp),
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -2714,6 +2759,8 @@ internal fun MessengerChatContent(
     encryption: MessengerEncryptionStatus?,
     encryptionLoading: Boolean,
     encryptionError: String?,
+    privacyExpanded: Boolean,
+    onClosePrivacy: () -> Unit,
     sending: Boolean,
     onEncryptionRetry: () -> Unit,
     directoryStatus: String?,
@@ -2860,8 +2907,7 @@ internal fun MessengerChatContent(
             }
         }
     }
-    var privacyExpanded by remember(dialog?.partnerUid) { mutableStateOf(false) }
-    NestedBackHandler(enabled = privacyExpanded) { privacyExpanded = false }
+    NestedBackHandler(enabled = privacyExpanded, onBack = onClosePrivacy)
     BoxWithConstraints(Modifier.fillMaxSize()) {
       val privacyHeight = (maxHeight * .35f).coerceIn(48.dp, 190.dp)
       Column(Modifier.fillMaxSize()) {
@@ -2871,26 +2917,21 @@ internal fun MessengerChatContent(
                 encryption?.cryptoReady == true)
         val sendEnabled = connection == "connected" && transportReady &&
             !encryptionLoading && !sending && encryptionError == null
-        Column(Modifier.fillMaxWidth().heightIn(max = privacyHeight).verticalScroll(rememberScrollState()).background(MaterialTheme.colorScheme.surface).testTag("dm-privacy-panel")) {
-            val shortStatus = when {
-                encryptionLoading -> "Проверяем шифрование"
-                encryptionError != null || encryption == null -> "Режим неизвестен · отправка заблокирована"
-                encryption.canUseLegacyTransport -> "Обычный чат · без E2EE"
-                encryption.cryptoReady -> "E2EE · защищённый режим"
-                else -> "E2EE не готово · отправка заблокирована"
-            }
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(shortStatus, Modifier.weight(1f).testTag("dm-privacy-status"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (transportReady && !encryptionLoading && encryptionError == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
-                TextButton(onClick = { privacyExpanded = !privacyExpanded },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("dm-privacy-toggle"),
-                    contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Text(if (privacyExpanded) "Свернуть" else "Подробнее")
-                }
-            }
-            val blocking = encryptionLoading || encryptionError != null || !transportReady
+        val blocking = encryptionLoading || encryptionError != null || !transportReady
+        val undecrypted = messages.any { it.contentType == "e2ee" &&
+            it.senderUid == dialog?.partnerUid && !decryptedE2ee.containsKey(it.uid) }
+        val needsStatusPanel = privacyExpanded || blocking || connection != "connected" ||
+            directoryChanged || directoryBusy || pendingEncryptedLoading || pendingEncryptedIds.isNotEmpty() ||
+            onRetryPendingSend != null || error != null || e2eeReceiveError != null || undecrypted
+        if (needsStatusPanel) Column(Modifier.fillMaxWidth().heightIn(max = privacyHeight)
+            .verticalScroll(rememberScrollState()).background(MaterialTheme.colorScheme.surface).testTag("dm-privacy-panel")) {
+            if (privacyExpanded || connection != "connected") Text(
+                listOfNotNull(if (privacyExpanded) dialog?.handle?.let { "@$it" } else null,
+                    connectionLabel(connection)).joinToString(" · "),
+                Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             if (privacyExpanded || blocking) Text(
                 if (encryptionLoading) "Проверяем политику шифрования. Отправка приостановлена."
                 else encryptionError ?: encryption?.explanation
@@ -2940,8 +2981,7 @@ internal fun MessengerChatContent(
             }
             error?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error) }
             e2eeReceiveError?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error) }
-            if (messages.any { it.contentType == "e2ee" &&
-                it.senderUid == dialog?.partnerUid && !decryptedE2ee.containsKey(it.uid) }) {
+            if (undecrypted) {
                 TextButton(onClick = onRetryE2ee, modifier = Modifier.padding(horizontal = 10.dp).heightIn(min = 48.dp)) { Text("Повторить расшифровку E2EE") }
             }
             if (privacyExpanded) Text("E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
@@ -3008,7 +3048,7 @@ internal fun MessengerChatContent(
             if (uri != null) onEncryptedAttach(uri)
         }
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 2.dp),
             verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             IconButton(
                 onClick = { encryptedPicker.launch("*/*") },
@@ -3108,18 +3148,20 @@ private fun Composer(
         BasicTextField(
             value = draft,
             onValueChange = onDraft,
-            modifier = Modifier.weight(1f).testTag("chat-composer-input").clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surface)
-                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
-                .heightIn(min = 48.dp, max = 136.dp),
+            modifier = Modifier.weight(1f).testTag("chat-composer-input").heightIn(min = 48.dp, max = 136.dp),
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 16.sp),
             decorationBox = { field ->
                 // Keep the padding inside BasicTextField's decoration so its
                 // entire 48dp surface is the real focus/touch target.
-                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    .padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
-                    if (draft.isEmpty()) Text(if (enabled) "Сообщение…" else disabledHint,
-                        fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    field()
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
+                    Box(Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp), contentAlignment = Alignment.CenterStart) {
+                        if (draft.isEmpty()) Text(if (enabled) "Сообщение…" else disabledHint,
+                            fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        field()
+                    }
                 }
             },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -3130,19 +3172,20 @@ private fun Composer(
         IconButton(
             onClick = { if (voiceMode) onVoiceTap?.invoke() else onSend() },
             enabled = enabled && (voiceMode || draft.isNotBlank()),
-            modifier = Modifier.size(48.dp).clip(RoundedCornerShape(14.dp))
-                .background(if (enabled && (voiceMode || draft.isNotBlank())) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.surfaceVariant)
-                .semantics {
+            modifier = Modifier.size(48.dp).semantics {
                     contentDescription = if (voiceMode) "Записать голосовое сообщение" else "Отправить сообщение"
                 },
         ) {
-            Icon(
-                painterResource(if (voiceMode) R.drawable.ic_voice_note else R.drawable.ic_send),
-                contentDescription = null, modifier = Modifier.size(22.dp),
-                tint = if (enabled && (voiceMode || draft.isNotBlank())) MaterialTheme.colorScheme.onPrimary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Box(Modifier.size(40.dp).clip(RoundedCornerShape(12.dp))
+                .background(if (enabled && (voiceMode || draft.isNotBlank())) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
+                Icon(
+                    painterResource(if (voiceMode) R.drawable.ic_voice_note else R.drawable.ic_send),
+                    contentDescription = null, modifier = Modifier.size(22.dp),
+                    tint = if (enabled && (voiceMode || draft.isNotBlank())) MaterialTheme.colorScheme.onPrimary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

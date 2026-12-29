@@ -117,18 +117,24 @@ class ChatImeAndBackTest {
             PubChatApi.DialogSummary("a", "Анна", "anna", null, null, null, 0),
             PubChatApi.DialogSummary("b", "Дмитрий", "dmitry", null, null, null, 0),
         )
-        val encryption = MessengerEncryptionStatus(ConversationSystemPolicy.OPTIONAL, ConversationEffectiveMode.PLAINTEXT, false)
+        var encryption by mutableStateOf<MessengerEncryptionStatus?>(MessengerEncryptionStatus(
+            ConversationSystemPolicy.OPTIONAL, ConversationEffectiveMode.PLAINTEXT, false))
+        var encryptionError by mutableStateOf<String?>(null)
         var active by mutableStateOf<String?>("a")
         var sequence = 0
         compose.setContent {
             PubChatTheme(darkTheme = false) {
+                var privacyExpanded by remember(active) { mutableStateOf(false) }
                 NestedBackHandler(enabled = active != null) { active = null }
                 Scaffold(topBar = { PubChatSectionHeader(
                     dialogs.firstOrNull { it.partnerUid == active }?.displayName ?: "Чаты",
                     listOfNotNull("В эфире", dialogs.firstOrNull { it.partnerUid == active }?.handle?.let { "@$it" }).joinToString(" · "),
                     connected = active != null,
                     onBack = if (active != null) ({ active = null }) else null,
-                    onCall = if (active != null) ({ _ -> }) else null, callsEnabled = active != null) }) { padding ->
+                    onCall = if (active != null) ({ _ -> }) else null, callsEnabled = active != null,
+                    privacy = if (active != null) messengerPrivacyHeader(encryption, false, encryptionError) else null,
+                    privacyExpanded = privacyExpanded,
+                    onPrivacyToggle = if (active != null) ({ privacyExpanded = !privacyExpanded }) else null) }) { padding ->
                     Box(Modifier.chatViewportInsets(padding).pubChatBackdrop()) {
                         val peer = active
                         if (peer == null) {
@@ -144,7 +150,8 @@ class ChatImeAndBackTest {
                                 onRetryE2ee = {}, pendingEncryptedIds = emptyList(),
                                 pendingEncryptedLoading = false, onRetryPendingEncrypted = {},
                                 currentAccountUid = "owner", connection = "connected", error = null,
-                                encryption = encryption, encryptionLoading = false, encryptionError = null,
+                                encryption = encryption, encryptionLoading = false, encryptionError = encryptionError,
+                                privacyExpanded = privacyExpanded, onClosePrivacy = { privacyExpanded = false },
                                 sending = pending?.sending == true, onEncryptionRetry = {}, directoryStatus = null,
                                 directoryBusy = false, directoryChanged = false, onCheckDirectory = {},
                                 onAcknowledgeDirectory = {}, onSaveAttachment = { _, _, done -> done(null) },
@@ -164,8 +171,8 @@ class ChatImeAndBackTest {
                 }
             }
         }
-        compose.onNodeWithTag("dm-privacy-status").assertIsDisplayed()
-        compose.onNodeWithText("Обычный чат · без E2EE").assertIsDisplayed()
+        compose.onNodeWithTag("dm-privacy-status", useUnmergedTree = true).assertIsDisplayed().assertTextEquals("Без E2EE")
+        compose.onNodeWithTag("dm-privacy-panel").assertDoesNotExist()
         compose.onNodeWithText("Проверить ключи устройств").assertDoesNotExist()
         screenshot("ux-r01-privacy-collapsed")
         compose.onNodeWithTag("dm-privacy-toggle").performClick()
@@ -173,6 +180,24 @@ class ChatImeAndBackTest {
         screenshot("ux-r01-privacy-expanded")
         pressBack()
         compose.onNodeWithText("Проверить ключи устройств").assertDoesNotExist()
+        compose.onNodeWithTag("dm-privacy-panel").assertDoesNotExist()
+        // Compact header never hides real state: an unknown policy must still
+        // show the actionable error and prevent sending, even while collapsed.
+        compose.runOnIdle { encryption = null; encryptionError = "Не удалось проверить политику" }
+        compose.onNodeWithTag("dm-privacy-status", useUnmergedTree = true).assertTextEquals("Режим неизвестен")
+        compose.onNodeWithText("Не удалось проверить политику").assertIsDisplayed()
+        compose.onNodeWithText("Повторить проверку шифрования").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Отправить сообщение").assertIsNotEnabled()
+        screenshot("ux-r03-privacy-blocked")
+        compose.runOnIdle {
+            encryptionError = null
+            encryption = MessengerEncryptionStatus(ConversationSystemPolicy.OPTIONAL, ConversationEffectiveMode.E2EE, true)
+        }
+        compose.onNodeWithTag("dm-privacy-status", useUnmergedTree = true).assertTextEquals("E2EE")
+        compose.onNodeWithTag("dm-privacy-panel").assertDoesNotExist()
+        compose.runOnIdle {
+            encryption = MessengerEncryptionStatus(ConversationSystemPolicy.OPTIONAL, ConversationEffectiveMode.PLAINTEXT, false)
+        }
         compose.onNodeWithTag("chat-composer-input").performClick().performTextInput("Первый")
         compose.onNodeWithContentDescription("Отправить сообщение").performClick()
         compose.onNodeWithContentDescription("Назад").performClick()
@@ -279,6 +304,7 @@ class ChatImeAndBackTest {
                 val density = androidx.compose.ui.platform.LocalDensity.current
                 CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density.density, fontScale)) {
                 var draft by remember { mutableStateOf("") }
+                var privacyExpanded by remember(section) { mutableStateOf(false) }
                 var dialogVisible by remember { mutableStateOf(false) }
                 NestedBackHandler(enabled = appBackDestination(section, AppSection.PEOPLE) != null && !dialogVisible) {
                     section = appBackDestination(section, AppSection.PEOPLE) ?: section
@@ -300,6 +326,9 @@ class ChatImeAndBackTest {
                                 onInfo = if (initialSection == AppSection.SPACE) { { dialogVisible = true } } else null,
                                 onCall = if (initialSection == AppSection.MESSENGER_CHAT) ({ video -> calls = calls + video }) else null,
                                 callsEnabled = true,
+                                privacy = if (initialSection == AppSection.MESSENGER_CHAT) messengerPrivacyHeader(encryption, false, null) else null,
+                                privacyExpanded = privacyExpanded, onPrivacyToggle = if (initialSection == AppSection.MESSENGER_CHAT)
+                                    ({ privacyExpanded = !privacyExpanded }) else null,
                             ) else Row(Modifier.fillMaxWidth().statusBarsPadding().height(48.dp)) {
                                 Text("Раздел: ${section.name}", Modifier.weight(1f))
                                 TextButton(onClick = { dialogVisible = true }) { Text("Диалог") }
@@ -320,6 +349,7 @@ class ChatImeAndBackTest {
                                     pendingEncryptedLoading = false, onRetryPendingEncrypted = {},
                                     currentAccountUid = "fixture", connection = "connected", error = null,
                                     encryption = encryption, encryptionLoading = false, encryptionError = null,
+                                    privacyExpanded = privacyExpanded, onClosePrivacy = { privacyExpanded = false },
                                     sending = false, onEncryptionRetry = {}, directoryStatus = null,
                                     directoryBusy = false, directoryChanged = false, onCheckDirectory = {},
                                     onAcknowledgeDirectory = {}, onSaveAttachment = { _, _, done -> done(null) },
@@ -393,9 +423,20 @@ class ChatImeAndBackTest {
         assertTrue("Composer controls share bottom alignment", kotlin.math.abs(attachment.bottom - input.bottom) <= 2 * px &&
             kotlin.math.abs(send.bottom - input.bottom) <= 2 * px)
         if (initialSection == AppSection.MESSENGER_CHAT) {
+            compose.onNodeWithTag("dm-privacy-panel").assertDoesNotExist()
+            val history = compose.onNodeWithTag("chat-history").fetchSemanticsNode().boundsInRoot
+            assertTrue("No separate call or privacy row between header $header and history $history",
+                kotlin.math.abs(history.top - header.bottom) <= 2 * px)
+            val toggle = compose.onNodeWithTag("dm-privacy-toggle").assertHasClickAction()
+            val toggleBounds = toggle.fetchSemanticsNode().boundsInRoot
+            assertTrue("Privacy target remains 48dp", toggleBounds.height >= minTouch && toggleBounds.width >= minTouch &&
+                toggleBounds.bottom <= header.bottom)
+            compose.onNodeWithTag("dm-privacy-status", useUnmergedTree = true).assertIsDisplayed().assertTextEquals("Без E2EE")
+            toggle.performClick()
             val privacy = compose.onNodeWithTag("dm-privacy-panel").fetchSemanticsNode().boundsInRoot
-            assertTrue("No separate call row between header $header and privacy $privacy",
-                kotlin.math.abs(privacy.top - header.bottom) <= 2 * px)
+            assertTrue("Expanded privacy starts immediately below header", kotlin.math.abs(privacy.top - header.bottom) <= 2 * px)
+            pressBack()
+            compose.onNodeWithTag("dm-privacy-panel").assertDoesNotExist()
             for (label in listOf("Голосовой звонок", "Видеозвонок")) {
                 val node = compose.onNodeWithContentDescription(label).assertIsDisplayed()
                 val bounds = node.fetchSemanticsNode().boundsInRoot
@@ -411,6 +452,27 @@ class ChatImeAndBackTest {
         compose.onNodeWithText("Проверка сообщения 27").assertIsDisplayed()
         compose.onNodeWithTag("chat-composer-input").assertIsDisplayed()
         screenshot("ux-$kind-$width-real-header-ime")
+        if (initialSection == AppSection.MESSENGER_CHAT) {
+            val history = compose.onNodeWithTag("chat-history").getUnclippedBoundsInRoot()
+            val count = if (fontScale == 1f) 4 else 3
+            (27 downTo 28-count).forEach { number ->
+                val bubble = compose.onNodeWithTag("chat-bubble-synthetic-$number", useUnmergedTree = true)
+                    .getUnclippedBoundsInRoot()
+                assertTrue("Complete bubble $number: $bubble within $history",
+                    bubble.top >= history.top && bubble.bottom <= history.bottom)
+            }
+        }
+        // Compact resting composer stays a full touch target; long input
+        // grows naturally while the latest bubble remains anchored.
+        val single = compose.onNodeWithTag("chat-composer-input").fetchSemanticsNode().boundsInRoot
+        assertTrue("Resting composer is one compact line: $single",
+            single.height >= minTouch && single.height <= 56 * px)
+        compose.onNodeWithTag("chat-composer-input").performTextReplacement(
+            "Первая строка\nВторая строка\nТретья строка")
+        val multi = compose.onNodeWithTag("chat-composer-input").fetchSemanticsNode().boundsInRoot
+        assertTrue("Multiline composer grows above IME", multi.height > single.height && multi.bottom <= single.bottom + 2 * px)
+        compose.onNodeWithText("Проверка сообщения 27").assertIsDisplayed()
+        screenshot("ux-$kind-$width-multiline")
         pressBack()
         compose.waitUntil(15_000) { imeBottom() == 0 }
     }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -68,7 +69,7 @@ internal fun RoomMessageCard(
     // TalkBack exposes the same labelled actions.
     var replyMenuOpen by remember(message.uid) { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().testTag("chat-bubble-${message.uid}"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = if (own) Arrangement.End else Arrangement.Start,
     ) {
