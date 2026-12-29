@@ -318,6 +318,30 @@ class AppController(context: Context) {
         }
     }
 
+    // Bind each queued report/read to the initiating Account; authenticated retries recheck it.
+    internal fun submitMessageReport(ownerUid: String, target: ru.pubchat.app.core.network.MessageReportTarget,
+        category: ru.pubchat.app.core.network.ReportCategory, description: String,
+        onResult: (ru.pubchat.app.core.network.ReportReceipt?, String?) -> Unit) {
+        executor.execute {
+            runCatching { authenticated {
+                check(api.me().accountUid == ownerUid)
+                api.reportMessage(target, category, description)
+            } }.onSuccess { result -> main.post { onResult(result, null) } }
+                .onFailure { error -> main.post { onResult(null, ru.pubchat.app.core.network.reportError(error)) } }
+        }
+    }
+
+    internal fun loadOwnReports(ownerUid: String, offset: Int,
+        onResult: (ru.pubchat.app.core.network.OwnReportPage?, String?) -> Unit) {
+        executor.execute {
+            runCatching { authenticated {
+                check(api.me().accountUid == ownerUid)
+                api.ownReports(offset)
+            } }.onSuccess { page -> main.post { onResult(page, null) } }
+                .onFailure { error -> main.post { onResult(null, ru.pubchat.app.core.network.reportError(error)) } }
+        }
+    }
+
     fun loadSpaceInvitations(
         offset: Int = 0,
         onResult: (SpaceInvitationPage?, String?) -> Unit,

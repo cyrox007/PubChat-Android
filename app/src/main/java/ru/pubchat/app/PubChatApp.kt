@@ -517,6 +517,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var section by remember { mutableStateOf(firstSection) }
     val shellAlive = remember { AtomicBoolean(true) }
     val sendScope = rememberCoroutineScope()
+    var reportTarget by remember(state.accountUid) { mutableStateOf<ru.pubchat.app.core.network.MessageReportTarget?>(null) }
     var people by remember { mutableStateOf<List<PubChatApi.PersonSummary>>(emptyList()) }
     var peopleLoading by remember { mutableStateOf(false) }
     var peopleError by remember { mutableStateOf<String?>(null) }
@@ -1363,6 +1364,9 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     NestedBackHandler(enabled = appBackDestination(section, personReturnSection) != null && !showRoomPanel) {
         navigateBack()
     }
+    reportTarget?.let { target ->
+        ru.pubchat.app.ui.components.MessageReportDialog(state.accountUid, target, controller) { reportTarget = null }
+    }
     if (showRoomPanel) activeSpace?.let { space ->
         RoomControlPanel(space, state.accountUid, controller,
             onClose = { showRoomPanel = false },
@@ -1534,6 +1538,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     onAttach = { uri -> controller.sendSpaceAttachment(uri, state.accountUid, state.displayName) { error -> chatError = error } },
                     onVoiceNote = { file -> controller.sendSpaceVoiceNote(file, state.accountUid, state.displayName) { error -> chatError = error } },
                     onVoiceError = { error -> chatError = error },
+                    onReport = { target -> reportTarget = target },
                     onSaveAttachment = { attachment, destination, done ->
                         controller.saveAttachment(attachment, destination, done)
                     },
@@ -1577,6 +1582,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 )
                 AppSection.MESSENGER_CHAT -> MessengerChatContent(
                     dialog = activeDialog,
+                    onReport = { target -> reportTarget = target },
                     messages = conversations[activeDialog?.partnerUid].orEmpty(),
                     decryptedE2ee = e2eeDecrypted[state.accountUid + ":" + activeDialog?.partnerUid].orEmpty(),
                     onEncryptedPreview = { attachment, done ->
@@ -2405,7 +2411,9 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
     onSaveAttachment: (PubChatApi.Attachment, android.net.Uri, (String?) -> Unit) -> Unit,
     onPreviewAttachment: (PubChatApi.Attachment, (java.io.File?, String?) -> Unit) -> Unit,
     onVoiceError: (String) -> Unit, onRetryPending: () -> Unit, onSend: () -> Unit,
-    rejectedSendReason: String? = null, onDismissRejectedSend: (() -> Unit)? = null) {
+    rejectedSendReason: String? = null, onDismissRejectedSend: (() -> Unit)? = null,
+
+    onReport: ((ru.pubchat.app.core.network.MessageReportTarget) -> Unit)? = null) {
     val listState = rememberChatTimelineState(space?.uid, messages.lastOrNull()?.let(::messageRowKey))
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -2482,6 +2490,8 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
                 RoomMessageCard(message, message.senderUid == currentAccountUid, source,
                     onReplyJump = source?.let { { scope.launch { listState.animateScrollToItem(messages.lastIndex - messages.indexOf(it)) }; Unit } },
                     onReply = if (message.contentType != "deleted" && !message.uid.startsWith("local:")) { { onReply(message) } } else null,
+                    onReport = ru.pubchat.app.core.network.reportTarget(ru.pubchat.app.core.network.MessageReportSource.SPACE, message, currentAccountUid)
+                        ?.let { target -> onReport?.let { action -> { action(target) } } },
                     onSaveAttachment = onSaveAttachment,
                     onPreviewAttachment = onPreviewAttachment)
             }
@@ -2838,6 +2848,7 @@ internal fun MessengerChatContent(
     onRetryPendingSend: (() -> Unit)? = null,
     rejectedSendReason: String? = null,
     onDismissRejectedSend: (() -> Unit)? = null,
+    onReport: ((ru.pubchat.app.core.network.MessageReportTarget) -> Unit)? = null,
 ) {
     val listState = rememberChatTimelineState(dialog?.partnerUid, messages.lastOrNull()?.let(::messageRowKey))
     val context = LocalContext.current
@@ -3087,6 +3098,9 @@ internal fun MessengerChatContent(
                             if (message.senderUid == currentAccountUid) TextButton(onClick = { onActionMode("edit") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Изменить") }
                             if (message.senderUid == currentAccountUid) TextButton(onClick = { onAction("delete") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Удалить") }
                             TextButton(onClick = { onAction("forward") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Переслать") }
+                            ru.pubchat.app.core.network.reportTarget(ru.pubchat.app.core.network.MessageReportSource.MESSENGER, message, currentAccountUid)?.let { target ->
+                                if (onReport != null) TextButton(onClick = { onReport(target) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Пожаловаться") }
+                            }
                         }
                         if (actionMode == "reply" || actionMode == "edit") {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
