@@ -1688,6 +1688,65 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                             }
                         }
                     },
+                    plainPending = dmPending?.takeIf { it.plainAttachment != null },
+                    canSelectPlainAttachment = dmPending == null && !memory.dmSends.hasPlainAttachment(),
+                    onPreparePlainAttachment = prepare@{ peer, uri ->
+                        if (!isActiveDialog(peer) || dmSending || memory.dmSends.get(peer) != null ||
+                            memory.dmSends.hasPlainAttachment() || dmEncryption?.canUseLegacyTransport != true ||
+                            dmEncryptionLoading || dmEncryptionError != null || durableE2eeLoading || durableE2eePending.isNotEmpty()) return@prepare
+                        val owner = state.accountUid
+                        val generation = dmEncryptionGeneration
+                        dmOtherBusy[peer] = true
+                        messengerError = null
+                        controller.preparePlainPrivateAttachment(owner, peer, uri) { attachment, error ->
+                            dmOtherBusy.remove(peer)
+                            if (isActiveDialog(peer)) {
+                                if (attachment != null && generation == dmEncryptionGeneration &&
+                                    dmEncryption?.canUseLegacyTransport == true && !dmEncryptionLoading && dmEncryptionError == null &&
+                                    memory.dmSends.stageAttachment(PendingMessengerSend(
+                                        java.util.UUID.randomUUID().toString(), peer, "", plainAttachment = attachment))) {
+                                    messengerError = null
+                                } else messengerError = error ?: "Диалог или режим изменился. Вложение не отправлено."
+                            }
+                        }
+                    },
+                    onSendPlainAttachment = sendFile@{
+                        val peer = activeDialog?.partnerUid ?: return@sendFile
+                        val pending = memory.dmSends.get(peer) ?: return@sendFile
+                        val attachment = pending.plainAttachment ?: return@sendFile
+                        val owner = state.accountUid
+                        if (!isActiveDialog(peer) || dmSending || !attachment.matches(owner, peer) ||
+                            dmEncryption?.canUseLegacyTransport != true || dmEncryptionLoading || dmEncryptionError != null ||
+                            durableE2eeLoading || durableE2eePending.isNotEmpty() || !memory.dmSends.begin(pending)) return@sendFile
+                        val attempt = requireNotNull(memory.dmSends.get(peer)).attempt
+                        messengerError = null
+                        val generation = dmEncryptionGeneration
+                        sendScope.launch {
+                            delay(25_000)
+                            if (memory.dmSends.get(peer)?.sending == true &&
+                                memory.dmSends.uncertain(pending.frontId, attempt) && isActiveDialog(peer))
+                                messengerError = "Подтверждение файла не получено. Проверьте историю или повторите ту же отправку."
+                        }
+                        controller.sendPlainPrivateAttachment(owner, peer, attachment, pending.frontId, stillCurrent = {
+                            isActiveDialog(peer) && memory.dmSends.get(peer)?.frontId == pending.frontId &&
+                                generation == dmEncryptionGeneration && dmEncryption?.canUseLegacyTransport == true &&
+                                !dmEncryptionLoading && dmEncryptionError == null
+                        }) { queued, error ->
+                            if (!queued && memory.dmSends.fail(pending.frontId, SendFailure(error ?: "Файл не отправлен", true), attempt)
+                                && isActiveDialog(peer)) {
+                                messengerError = error ?: "Файл не отправлен"
+                                checkMessengerEncryption(peer)
+                            }
+                        }
+                    },
+                    onDiscardPlainAttachment = {
+                        activeDialog?.partnerUid?.let { peer ->
+                            memory.dmSends.get(peer)?.let { pending ->
+                                if (memory.dmSends.discardUnsentOrRejectedAttachment(peer, pending.frontId))
+                                    messengerError = null
+                            }
+                        }
+                    },
                     draft = dmDraft,
                     onDraft = { dmDraft = it },
                     selectedUid = selectedMessageUid,
@@ -1701,7 +1760,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                         val sentDraft = messengerDrafts.snapshot(peer)
                         if (sentDraft.text.isBlank() || dmSending) return@MessengerChatContent
                         val old = memory.dmSends.get(peer)
-                        if (old != null && old.text != sentDraft.text.trim()) {
+                        if (old != null && (old.plainAttachment != null || old.text != sentDraft.text.trim())) {
                             messengerError = "Сначала подтвердите предыдущую отправку; новый черновик сохранён."
                             return@MessengerChatContent
                         }
@@ -1710,11 +1769,11 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                             java.util.UUID.randomUUID().toString(), peer, sentDraft.text.trim(),
                             encrypted, sentDraft, sending = false))
                     },
-                    onRetryPendingSend = dmPending?.takeIf { !it.sending && durableE2eePending.isEmpty() }?.let { pending ->
+                    onRetryPendingSend = dmPending?.takeIf { it.plainAttachment == null && !it.sending && durableE2eePending.isEmpty() }?.let { pending ->
                         { sendPendingMessenger(pending) }
                     },
-                    rejectedSendReason = dmPending?.rejectionReason,
-                    onDismissRejectedSend = dmPending?.takeIf { it.rejectionReason != null && !it.sending &&
+                    rejectedSendReason = dmPending?.takeIf { it.plainAttachment == null }?.rejectionReason,
+                    onDismissRejectedSend = dmPending?.takeIf { it.plainAttachment == null && it.rejectionReason != null && !it.sending &&
                         !durableE2eeLoading && durableE2eePending.isEmpty() }?.let { captured ->
                         {
                             if (memory.dmSends.dismissRejected(captured.peerUid, captured.frontId) &&
@@ -2872,6 +2931,11 @@ internal fun MessengerChatContent(
     rejectedSendReason: String? = null,
     onDismissRejectedSend: (() -> Unit)? = null,
     onReport: ((ru.pubchat.app.core.network.MessageReportTarget) -> Unit)? = null,
+    plainPending: PendingMessengerSend? = null,
+    canSelectPlainAttachment: Boolean = false,
+    onPreparePlainAttachment: (String, android.net.Uri) -> Unit = { _, _ -> },
+    onSendPlainAttachment: () -> Unit = {},
+    onDiscardPlainAttachment: () -> Unit = {},
 ) {
     val listState = rememberChatTimelineState(dialog?.partnerUid, messages.lastOrNull()?.let(::messageRowKey))
     val context = LocalContext.current
@@ -3077,7 +3141,9 @@ internal fun MessengerChatContent(
             if (undecrypted) {
                 TextButton(onClick = onRetryE2ee, modifier = Modifier.padding(horizontal = 10.dp).heightIn(min = 48.dp)) { Text("Повторить расшифровку E2EE") }
             }
-            if (privacyExpanded) Text("E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
+            if (privacyExpanded) Text(if (encryption?.canUseLegacyTransport == true)
+                "Обычные вложения до 2 МиБ. Отправка только после подтверждения."
+                else "E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
                 Modifier.padding(horizontal = 14.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -3137,23 +3203,63 @@ internal fun MessengerChatContent(
         }
         val encryptedReady = sendEnabled &&
             encryption?.effectiveMode == ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE &&
-            encryption?.cryptoReady == true && !pendingEncryptedLoading && pendingEncryptedIds.isEmpty()
+            encryption?.cryptoReady == true && !pendingEncryptedLoading && pendingEncryptedIds.isEmpty() && plainPending == null
         val encryptedPicker = rememberLauncherForActivityResult(
             ActivityResultContracts.GetContent()
         ) { uri ->
             if (uri != null) onEncryptedAttach(uri)
         }
+        val plainReady = sendEnabled && encryption?.canUseLegacyTransport == true &&
+            !pendingEncryptedLoading && pendingEncryptedIds.isEmpty()
+        var plainPickerPeer by remember(currentAccountUid, dialog?.partnerUid) { mutableStateOf<String?>(null) }
+        val plainPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            val expected = plainPickerPeer
+            plainPickerPeer = null
+            if (uri != null && expected != null && expected == dialog?.partnerUid && plainReady && canSelectPlainAttachment && plainPending == null) {
+                onPreparePlainAttachment(expected, uri)
+            }
+        }
+        plainPending?.let { pending -> pending.plainAttachment?.let { attachment ->
+            val sameDialog = attachment.matches(currentAccountUid, dialog?.partnerUid.orEmpty())
+            Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(attachment.name, style = MaterialTheme.typography.titleSmall, maxLines = 2)
+                    Text("${attachment.size} байт · обычная отправка (без E2EE); файл доступен серверу.", style = MaterialTheme.typography.bodySmall)
+                    if (!sameDialog) Text("Ожидает в исходном диалоге; здесь отправить нельзя.")
+                    else {
+                        Text("Получатель: ${dialog?.displayName.orEmpty()}", style = MaterialTheme.typography.bodySmall)
+                        if (encryption?.canUseLegacyTransport != true) Text("Режим не подтверждён как обычный. Отправка заблокирована.")
+                    }
+                    pending.rejectionReason?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (pending.attachmentAttempted && pending.rejectionReason == null) Text("Если подтверждение потеряно, проверьте историю. Повтор использует тот же идентификатор.", style = MaterialTheme.typography.bodySmall)
+                    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = onSendPlainAttachment, enabled = sameDialog && plainReady) {
+                            Text(if (sending) "Ожидаем подтверждения…" else if (pending.attachmentAttempted) "Повторить отправку" else "Отправить без E2EE")
+                        }
+                        TextButton(onClick = onDiscardPlainAttachment, enabled = !sending &&
+                            (!pending.attachmentAttempted || pending.rejectionReason != null)) {
+                            Text(if (pending.attachmentAttempted) "Снять ожидание" else "Отмена")
+                        }
+                    }
+                }
+            }
+        } }
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
             .padding(horizontal = 8.dp, vertical = 2.dp),
             verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            IconButton(
+            if (encryption?.canUseLegacyTransport == true) IconButton(
+                onClick = { plainPickerPeer = dialog?.partnerUid; if (plainPickerPeer != null) plainPicker.launch("*/*") },
+                enabled = plainReady && canSelectPlainAttachment && plainPending == null,
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Выбрать обычное вложение без E2EE" },
+            ) { Icon(painterResource(R.drawable.ic_attach_media), contentDescription = null, modifier = Modifier.size(22.dp)) }
+            else IconButton(
                 onClick = { encryptedPicker.launch("*/*") },
-                enabled = encryptedReady,
+                enabled = encryptedReady && plainPending == null,
                 modifier = Modifier.size(48.dp).semantics {
                     contentDescription = "Отправить файл со сквозным шифрованием"
                 },
             ) { Icon(painterResource(R.drawable.ic_encrypted_attachment), contentDescription = null, modifier = Modifier.size(24.dp)) }
-            Box(Modifier.weight(1f)) { Composer(draft, onDraft, sendEnabled, onSend, padded = false, disabledHint =
+            Box(Modifier.weight(1f)) { Composer(draft, onDraft, sendEnabled && plainPending == null, onSend, padded = false, disabledHint =
                 if (sending) "Отправка…" else if (connection != "connected") "Соединение…" else "Отправка недоступна") }
         }
 

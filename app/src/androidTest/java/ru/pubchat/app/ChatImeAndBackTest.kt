@@ -652,7 +652,7 @@ class ChatImeAndBackTest {
         compose.onNodeWithText("Проверка сообщения 27").assertIsDisplayed()
         val header = compose.onNodeWithTag("pubchat-section-header").fetchSemanticsNode().boundsInRoot
         val attachmentName = if (initialSection == AppSection.SPACE)
-            "Добавить файл, голосовое или видеосообщение" else "Отправить файл со сквозным шифрованием"
+            "Добавить файл, голосовое или видеосообщение" else "Выбрать обычное вложение без E2EE"
         val attachment = compose.onNodeWithContentDescription(attachmentName).fetchSemanticsNode().boundsInRoot
         val input = compose.onNodeWithTag("chat-composer-input").fetchSemanticsNode().boundsInRoot
         val send = compose.onNodeWithContentDescription("Отправить сообщение").fetchSemanticsNode().boundsInRoot
