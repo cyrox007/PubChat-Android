@@ -313,6 +313,163 @@ class ChatImeAndBackTest {
         compose.onNodeWithContentDescription("Отправка не подтверждена", useUnmergedTree = true).assertExists()
     }
 
+    /**
+     * R03-P2: exercise the real native Space composer, retry button and Back
+     * through a real unconnected AppController for the second attempt. The
+     * accepted first socket queue, disconnect and eventual server frame are
+     * deliberately deterministic synthetic events (no login/network).
+     * All pending, draft and canonical-message transitions use production
+     * helpers exactly as AuthenticatedShell does.
+     */
+    @Test fun spaceReopenManualRetryLocalRejectionThenLateAckKeepsOriginalId() {
+        lateinit var controller: AppController
+        compose.activityRule.scenario.onActivity {
+            it.enableEdgeToEdge()
+            it.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            controller = AppController(it)
+        }
+        try {
+            val drafts = ru.pubchat.app.core.DraftMemory(mutableStateMapOf())
+            val pendingByRoom = mutableStateMapOf<String, ru.pubchat.app.core.realtime.RoomPendingSend>()
+            val room = PubChatApi.SpaceSummary("room-p2", "Пространство P2",
+                null, null, null, "active", "member", null)
+            val owner = "owner-fixture"
+            val front = "same-front-p2"
+            drafts.write(room.uid, "Первое сообщение")
+            drafts.write("other-room", "Чужой черновик")
+            var active by mutableStateOf(true)
+            var connection by mutableStateOf("connected")
+            var messages by mutableStateOf<List<PubChatApi.ChatMessage>>(emptyList())
+            var error by mutableStateOf<String?>(null)
+            var localRetryQueued: Boolean? = null
+            val dispatched = mutableListOf<String>()
+
+            fun optimistic(pending: ru.pubchat.app.core.realtime.RoomPendingSend) = PubChatApi.ChatMessage(
+                uid = "local:${pending.frontId}", frontId = pending.frontId, content = pending.text,
+                senderUid = owner, senderName = "Тест", createdAt = pending.createdAt,
+                contentType = "text", deliveryState = pending.status)
+            fun updatePending(updated: ru.pubchat.app.core.realtime.RoomPendingSend) {
+                pendingByRoom[updated.roomUid] = updated
+                if (active) messages = ru.pubchat.app.core.network.mergeCanonicalMessage(messages, optimistic(updated))
+            }
+            fun markFailure(frontId: String, failure: ru.pubchat.app.core.realtime.SendFailure, attempt: Int? = null) {
+                val current = pendingByRoom[room.uid]?.takeIf { it.frontId == frontId } ?: return
+                current.fail(failure, attempt)?.let { updatePending(it); error = failure.message }
+            }
+            fun dispatch() {
+                val current = pendingByRoom[room.uid] ?: return
+                val started = current.begin()
+                updatePending(started)
+                dispatched += started.frontId
+                if (dispatched.size == 1) return // first socket accepted, ACK intentionally delayed
+                // This invokes the actual sendSpaceMessage path (no underlying
+                // socket); a false result is definitive for THIS attempt only.
+                val queued = controller.sendSpaceMessage(started.text, owner, "Тест", frontId = started.frontId)
+                localRetryQueued = queued
+                if (!queued) markFailure(started.frontId, ru.pubchat.app.core.realtime.SendFailure(
+                    "Соединение ещё не готово. Сообщение не отправлено.", true), started.attempt)
+            }
+            fun receiveOwnAck(frame: org.json.JSONObject) {
+                val incoming = requireNotNull(ru.pubchat.app.core.network.parseChatMessage(frame))
+                if (active) messages = ru.pubchat.app.core.network.mergeCanonicalMessage(messages, incoming)
+                val waiting = pendingByRoom[room.uid] ?: return
+                if (incoming.senderUid != owner || incoming.frontId != waiting.frontId || incoming.uid.startsWith("local:")) return
+                waiting.draftSnapshot?.let { drafts.clearIfUnchanged(waiting.roomUid, it) }
+                pendingByRoom.remove(waiting.roomUid)
+                error = null
+            }
+            fun backToList() {
+                pendingByRoom[room.uid]?.takeIf { it.status == "sending" }?.let {
+                    pendingByRoom[room.uid] = it.copy(status = "uncertain")
+                }
+                controller.closeSpace()
+                active = false
+            }
+            compose.setContent {
+                PubChatTheme(darkTheme = false) {
+                    NestedBackHandler(enabled = active) { backToList() }
+                    Scaffold(topBar = { PubChatSectionHeader(
+                        if (active) room.name else "Пространства",
+                        if (active) "Подключение" else "Список",
+                        onBack = if (active) ({ backToList() }) else null) }) { padding ->
+                        Box(Modifier.chatViewportInsets(padding).pubChatBackdrop()) {
+                            if (!active) {
+                                TextButton(onClick = {
+                                    active = true
+                                    connection = "connected" // fixture signals reconnected UI before local retry
+                                    messages = pendingByRoom[room.uid]?.let { listOf(optimistic(it)) }.orEmpty()
+                                }) { Text(room.name) }
+                            } else {
+                                val pending = pendingByRoom[room.uid]
+                                SpaceChatContent(room, messages, owner, connection, error, drafts.read(room.uid),
+                                    { drafts.write(room.uid, it) }, null, pending?.status == "sending",
+                                    {}, {}, {}, {}, { _, _, done -> done(null) }, { _, done -> done(null, null) },
+                                    {}, ::dispatch, onSend = {
+                                        if (pendingByRoom[room.uid] == null && drafts.read(room.uid).isNotBlank()) {
+                                            val snap = drafts.snapshot(room.uid)
+                                            updatePending(ru.pubchat.app.core.realtime.RoomPendingSend(
+                                                front, room.uid, snap.text, null, draftSnapshot = snap))
+                                            dispatch()
+                                        }
+                                    }, rejectedSendReason = pending?.rejectionReason,
+                                    onDismissRejectedSend = pending?.takeIf { it.canDismiss }?.let { captured ->
+                                        { if (pendingByRoom[room.uid]?.frontId == captured.frontId &&
+                                            pendingByRoom[room.uid]?.canDismiss == true) pendingByRoom.remove(room.uid) }
+                                    })
+                            }
+                        }
+                    }
+                }
+            }
+            compose.onNodeWithContentDescription("Отправить сообщение").performClick()
+            compose.runOnIdle {
+                assertEquals(listOf(front), dispatched)
+                assertEquals("sending", pendingByRoom[room.uid]?.status)
+                connection = "disconnected"
+                markFailure(front, ru.pubchat.app.core.realtime.SendFailure("Соединение прервалось"), 1)
+            }
+            compose.onNodeWithContentDescription("Отправка не подтверждена", useUnmergedTree = true).assertExists()
+            pressBack()
+            compose.onNodeWithText(room.name).performClick()
+            compose.onNodeWithTag("chat-bubble-local:$front", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithText("Нет подтверждения отправки · Повторить").performClick()
+            compose.runOnIdle {
+                assertEquals(listOf(front, front), dispatched)
+                assertEquals(false, localRetryQueued)
+                val retained = requireNotNull(pendingByRoom[room.uid])
+                assertTrue(retained.priorUncertainAttempt)
+                assertEquals(front, retained.frontId)
+                assertEquals(2, retained.attempt)
+                assertEquals("uncertain", retained.status)
+                assertFalse(retained.canDismiss)
+            }
+            compose.onNodeWithTag("dismiss-rejected-send").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Отправка не подтверждена", useUnmergedTree = true).assertExists()
+            compose.onNodeWithTag("chat-composer-input").performClick().performTextReplacement("Новая редакция")
+            compose.onNodeWithContentDescription("Отправить сообщение").performClick()
+            compose.runOnIdle {
+                assertEquals(listOf(front, front), dispatched)
+                assertEquals("Новая редакция", drafts.read(room.uid))
+                // Delayed own canonical frame (server persisted attempt 1).
+                val ack = org.json.JSONObject().put("uid", "server-p2-canonical").put("frontId", front)
+                    .put("content", "Первое сообщение").put("content_type", "text")
+                    .put("sender", org.json.JSONObject().put("uid", owner).put("name", "Тест"))
+                receiveOwnAck(ack)
+                receiveOwnAck(ack) // retransmitted canonical frame is not a second bubble
+                assertNull(pendingByRoom[room.uid])
+                assertEquals(listOf("server-p2-canonical"), messages.map { it.uid })
+                assertEquals("sent", messages.single().deliveryState)
+                assertEquals("Новая редакция", drafts.read(room.uid))
+                assertEquals("Чужой черновик", drafts.read("other-room"))
+            }
+            compose.onNodeWithText("Первое сообщение").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Отправлено", useUnmergedTree = true).assertExists()
+            compose.onNodeWithText("Нет подтверждения отправки · Повторить").assertDoesNotExist()
+        } finally {
+            compose.runOnUiThread { controller.close() }
+        }
+    }
+
     private fun exerciseListAndNavigation(width: Int, fontScale: Float) {
         val dialogs = listOf(
             PubChatApi.DialogSummary("fixture-a", "Анна — тест", "anna", null, "Макеты готовы", null, 2),
