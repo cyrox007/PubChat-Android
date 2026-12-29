@@ -14,6 +14,8 @@ internal data class PendingMessengerSend(
     val draftSnapshot: DraftSnapshot? = null,
     val sending: Boolean = true,
     val attempt: Int = 0,
+    val rejectionReason: String? = null,
+    val priorUncertainAttempt: Boolean = false,
 ) {
     fun canRetryEncrypted(peerUid: String, draft: String): Boolean =
         encrypted && this.peerUid == peerUid && this.text == draft.trim()
@@ -36,13 +38,34 @@ internal class PendingMessengerBook(
         val old = entries[send.peerUid]
         if (old != null && old.frontId != send.frontId) return false
         if (entries.values.any { it.frontId == send.frontId && it.peerUid != send.peerUid }) return false
-        entries[send.peerUid] = (old ?: send).copy(sending = true, attempt = (old?.attempt ?: 0) + 1)
+        entries[send.peerUid] = (old ?: send).copy(
+            sending = true, attempt = (old?.attempt ?: 0) + 1, rejectionReason = null,
+            priorUncertainAttempt = old?.priorUncertainAttempt == true ||
+                (old != null && old.attempt > 0 && old.rejectionReason == null),
+        )
         return true
     }
     fun uncertain(frontId: String, attempt: Int? = null): Boolean {
         val old = find(frontId) ?: return false
         if (attempt != null && old.attempt != attempt) return false
+        if (old.rejectionReason != null) return false
         entries[old.peerUid] = old.copy(sending = false)
+        return true
+    }
+    fun fail(frontId: String, failure: SendFailure, attempt: Int? = null): Boolean {
+        val old = find(frontId) ?: return false
+        if (attempt != null && old.attempt != attempt) return false
+        // WebSocket failures have only frontId, not attempt. After a retry a
+        // delayed negative frame cannot establish the newest attempt failed.
+        if (!failure.definitive || old.priorUncertainAttempt || (attempt == null && old.attempt > 1))
+            return uncertain(frontId, attempt)
+        entries[old.peerUid] = old.copy(sending = false, rejectionReason = failure.message)
+        return true
+    }
+    fun dismissRejected(peer: String, frontId: String): Boolean {
+        val old = entries[peer]?.takeIf { it.matchesEcho(frontId, peer) } ?: return false
+        if (old.sending || old.rejectionReason == null || old.priorUncertainAttempt) return false
+        entries.remove(peer)
         return true
     }
     fun disconnectPlain() {

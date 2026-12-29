@@ -192,14 +192,15 @@ internal fun RoomMessageCard(
                     )
                     if (own) {
                         Spacer(Modifier.width(4.dp))
-                        Text(
-                            if (message.isRead) "✓✓" else "✓",
-                            modifier = Modifier.semantics {
-                                contentDescription = if (message.isRead) "Прочитано" else "Отправлено"
-                            },
+                        val (mark, label) = if (message.uid.startsWith("local:")) when (message.deliveryState) {
+                            "rejected" -> "!" to "Отправка отклонена"
+                            "uncertain" -> "?" to "Отправка не подтверждена"
+                            else -> "…" to "Отправляется"
+                        } else if (message.isRead) "✓✓" to "Прочитано" else "✓" to "Отправлено"
+                        Text(mark, modifier = Modifier.semantics { contentDescription = label },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                            color = if (message.uid.startsWith("local:")) MaterialTheme.colorScheme.onSurfaceVariant
+                                else MaterialTheme.colorScheme.primary)
                     }
                 }
             }

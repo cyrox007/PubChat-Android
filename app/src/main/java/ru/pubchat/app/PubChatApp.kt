@@ -34,7 +34,8 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.platform.LocalDensity
 import ru.pubchat.app.core.DraftMemory
 import ru.pubchat.app.core.DraftIdentity
-import ru.pubchat.app.core.DraftSnapshot
+import ru.pubchat.app.core.realtime.SendFailure
+import ru.pubchat.app.core.realtime.RoomPendingSend
 import ru.pubchat.app.core.unreadAfterMessage
 import ru.pubchat.app.core.realtime.PendingMessengerBook
 import androidx.compose.runtime.key
@@ -612,7 +613,9 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
 
     fun closeSpaceForNavigation() {
         activeSpace?.uid?.let { uid ->
-            memory.roomSends[uid]?.let { memory.roomSends[uid] = it.copy(status = "uncertain") }
+            memory.roomSends[uid]?.takeIf { it.status == "sending" }?.let {
+                memory.roomSends[uid] = it.copy(status = "uncertain")
+            }
         }
         controller.closeSpace()
     }
@@ -857,6 +860,19 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         }
     }
 
+    fun failRoom(roomUid: String, frontId: String, failure: SendFailure, attempt: Int? = null) {
+        val current = memory.roomSends[roomUid]?.takeIf { it.frontId == frontId } ?: return
+        val updated = current.fail(failure, attempt) ?: return
+        memory.roomSends[roomUid] = updated
+        if (shellAlive.get() && activeSpace?.uid == roomUid && section == AppSection.SPACE) {
+            messages = messages.map { item ->
+                if (item.frontId == frontId && item.uid.startsWith("local:"))
+                    item.copy(deliveryState = updated.status) else item
+            }
+            chatError = failure.message
+        }
+    }
+
     fun openSpace(space: PubChatApi.SpaceSummary) {
         closeSpaceForNavigation()
         roomReply = null
@@ -888,58 +904,57 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
             onConnection = {
                 if (activeSpace?.uid == space.uid) connection = it
                 if (it == "disconnected" || it == "reconnecting") {
-                    memory.roomSends[space.uid]?.let { pending ->
-                        memory.roomSends[space.uid] = pending.copy(status = "uncertain")
-                        if (activeSpace?.uid == space.uid) messages = messages.map { message ->
-                            if (message.frontId == pending.frontId && message.uid.startsWith("local:"))
-                                message.copy(deliveryState = "uncertain") else message
-                        }
+                    memory.roomSends[space.uid]?.takeIf { it.status == "sending" }?.let { pending ->
+                        failRoom(space.uid, pending.frontId, SendFailure(
+                            "Соединение прервалось. Проверьте историю или повторите с тем же ID."), pending.attempt)
                     }
                 }
             },
             onError = { if (activeSpace?.uid == space.uid) chatError = it },
+            onSendFailed = { frontId, failure ->
+                if (memory.roomSends[space.uid]?.frontId == frontId) failRoom(space.uid, frontId, failure)
+                else if (activeSpace?.uid == space.uid) chatError = failure.message
+            },
         )
     }
 
     fun sendPendingRoom(pending: RoomPendingSend) {
-        if (activeSpace?.uid != pending.roomUid || memory.roomSends[pending.roomUid]?.frontId != pending.frontId) return
-        val attempt = (memory.roomSends[pending.roomUid]?.attempt ?: 0) + 1
-        memory.roomSends[pending.roomUid] = pending.copy(status = "sending", attempt = attempt)
+        if (activeSpace?.uid != pending.roomUid) return
+        val current = memory.roomSends[pending.roomUid]?.takeIf { it.frontId == pending.frontId } ?: return
+        if (connection != "connected") {
+            if (current.attempt == 0) failRoom(current.roomUid, current.frontId,
+                SendFailure("Соединение ещё не готово. Сообщение не отправлено.", true), current.attempt)
+            return
+        }
+        // The initial optimistic record has attempt 0. Never double-dispatch an active attempt.
+        if (current.attempt > 0 && current.status == "sending") return
+        val started = current.begin()
+        memory.roomSends[pending.roomUid] = started
+        val attempt = started.attempt
         messages = messages.map { item ->
             if (item.frontId == pending.frontId && item.uid.startsWith("local:"))
                 item.copy(deliveryState = "sending") else item
         }
-        fun markUncertain(reason: String?) {
-            val current = memory.roomSends[pending.roomUid]
-            if (current != null && current.frontId == pending.frontId && current.attempt == attempt) {
-                memory.roomSends[pending.roomUid] = current.copy(status = "uncertain")
-                if (shellAlive.get() && activeSpace?.uid == pending.roomUid && section == AppSection.SPACE) {
-                    messages = messages.map { item ->
-                        if (item.frontId == pending.frontId && item.uid.startsWith("local:"))
-                            item.copy(deliveryState = "uncertain") else item
-                    }
-                    chatError = reason ?: "Нет подтверждения сервера. Проверьте историю или повторите с тем же ID."
-                }
-            }
-        }
         sendScope.launch {
             delay(25_000)
-            if (memory.roomSends[pending.roomUid]?.status == "sending") markUncertain(null)
+            if (memory.roomSends[pending.roomUid]?.status == "sending")
+                failRoom(pending.roomUid, pending.frontId, SendFailure(
+                    "Нет подтверждения сервера. Проверьте историю или повторите с тем же ID."), attempt)
         }
         if (pending.replyUid != null) {
-            controller.replyRoomMessage(pending.replyUid, pending.text, pending.frontId) { saved, error ->
+            controller.replyRoomMessage(pending.replyUid, pending.text, pending.frontId) { saved, failure ->
                 if (saved != null && saved.frontId == pending.frontId && saved.senderUid == state.accountUid) {
                     if (shellAlive.get() && activeSpace?.uid == pending.roomUid) messages = mergeMessage(messages, saved)
                     confirmRoom(pending)
-                } else markUncertain(error)
+                } else failRoom(pending.roomUid, pending.frontId,
+                    failure ?: SendFailure("Ответ не подтверждён сервером"), attempt)
             }
         } else if (!controller.sendSpaceMessage(
                 pending.text, state.accountUid, state.displayName, frontId = pending.frontId
             )) {
-            markUncertain("Соединение ещё не готово. Повторите после восстановления.")
-        } else {
-            chatError = null
-        }
+            failRoom(pending.roomUid, pending.frontId, SendFailure(
+                "Соединение ещё не готово. Сообщение не отправлено.", true), attempt)
+        } else chatError = null
     }
 
     fun decryptDialogMessages(peerUid: String, items: List<PubChatApi.ChatMessage>) {
@@ -1005,13 +1020,12 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
             onSendConfirmed = { frontId, peerUid ->
                 if (memory.dmSends.confirm(frontId, peerUid, messengerDrafts) && isActiveDialog(peerUid)) messengerError = null
             },
-            onSendFailed = { frontId, reason ->
+            onSendFailed = { frontId, failure ->
                 val pending = memory.dmSends.find(frontId)
-                if (pending != null) {
-                    memory.dmSends.uncertain(frontId)
+                if (pending != null && !pending.encrypted && memory.dmSends.fail(frontId, failure)) {
                     if (isActiveDialog(pending.peerUid)) {
-                        messengerError = reason
-                        if (reason.startsWith("Повтор обнаружен сервером")) controller.requestConversation(pending.peerUid)
+                        messengerError = failure.message
+                        if (!failure.definitive) controller.requestConversation(pending.peerUid)
                     }
                 }
             },
@@ -1141,13 +1155,24 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 messengerError = "Нет подтверждения сервера. Можно повторить с тем же ID."
             }
         }
-        val completed: (Boolean, String?) -> Unit = { accepted, failure ->
+        val completed: (Boolean, SendFailure?) -> Unit = { accepted, failure ->
             if (accepted && pending.encrypted) {
                 if (memory.dmSends.confirm(pending.frontId, peer, messengerDrafts) && isActiveDialog(peer)) messengerError = null
             } else if (!accepted) {
-                if (memory.dmSends.uncertain(pending.frontId, attempt) && isActiveDialog(peer)) {
-                    messengerError = failure ?: "Сообщение не отправлено"
+                val result = failure ?: SendFailure("Сообщение не подтверждено")
+                if (memory.dmSends.fail(pending.frontId, result, attempt) && isActiveDialog(peer)) {
+                    messengerError = result.message
                     checkMessengerEncryption(peer)
+                    if (pending.encrypted && memory.dmSends.get(peer)?.rejectionReason == null) {
+                        durableE2eeLoading = true
+                        controller.recoverEncryptedPendingIds(state.accountUid, peer) { ids, error ->
+                            if (isActiveDialog(peer)) {
+                                durableE2eePending = ids
+                                durableE2eeLoading = false
+                                if (error != null) messengerError = error
+                            }
+                        }
+                    }
                 }
             }
             // Plaintext is confirmed solely by the matching server echo/history.
@@ -1515,11 +1540,29 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     onPreviewAttachment = { attachment, done ->
                         controller.previewAttachment(attachment, done)
                     },
-                    onRetryPending = { activeSpace?.uid?.let { memory.roomSends[it] }?.takeIf { it.status == "uncertain" }?.let(::sendPendingRoom) },
+                    onRetryPending = { activeSpace?.uid?.let { memory.roomSends[it] }?.takeIf { it.status in setOf("uncertain", "rejected") }?.let(::sendPendingRoom) },
+                    rejectedSendReason = roomPending?.rejectionReason,
+                    onDismissRejectedSend = roomPending?.takeIf { it.canDismiss }?.let { captured ->
+                        {
+                            val uid = captured.roomUid
+                            val current = memory.roomSends[uid]
+                            if (current != null && current.frontId == captured.frontId && current.canDismiss) {
+                                memory.roomSends.remove(uid)
+                                if (activeSpace?.uid == uid) {
+                                    messages = messages.filterNot { it.uid == "local:${captured.frontId}" }
+                                    chatError = null
+                                }
+                            }
+                        }
+                    },
                     onSend = send@{
                         val spaceUid = activeSpace?.uid ?: return@send
                         val sentDraft = roomDrafts.snapshot(spaceUid)
-                        if (sentDraft.text.isBlank() || memory.roomSends[spaceUid] != null) return@send
+                        if (sentDraft.text.isBlank()) return@send
+                        if (memory.roomSends[spaceUid] != null) {
+                            chatError = "Сначала завершите предыдущую отправку; новый черновик сохранён."
+                            return@send
+                        }
                         val frontId = java.util.UUID.randomUUID().toString()
                         val pending = RoomPendingSend(
                             frontId = frontId, roomUid = spaceUid,
@@ -1556,7 +1599,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                                     if (accepted) {
                                         durableE2eePending = durableE2eePending - frontId
                                         messengerError = null
-                                    } else messengerError = failure ?: "Подтверждение E2EE пока не получено"
+                                    } else messengerError = failure?.message ?: "Подтверждение E2EE пока не получено"
                                 }
                             }
                         }
@@ -1640,6 +1683,14 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     },
                     onRetryPendingSend = dmPending?.takeIf { !it.sending && durableE2eePending.isEmpty() }?.let { pending ->
                         { sendPendingMessenger(pending) }
+                    },
+                    rejectedSendReason = dmPending?.rejectionReason,
+                    onDismissRejectedSend = dmPending?.takeIf { it.rejectionReason != null && !it.sending &&
+                        !durableE2eeLoading && durableE2eePending.isEmpty() }?.let { captured ->
+                        {
+                            if (memory.dmSends.dismissRejected(captured.peerUid, captured.frontId) &&
+                                isActiveDialog(captured.peerUid)) messengerError = null
+                        }
                     },
                     onAction = { action ->
                         val uid = selectedMessageUid ?: return@MessengerChatContent
@@ -2353,7 +2404,8 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
     onAttach: (android.net.Uri) -> Unit, onVoiceNote: (java.io.File) -> Unit,
     onSaveAttachment: (PubChatApi.Attachment, android.net.Uri, (String?) -> Unit) -> Unit,
     onPreviewAttachment: (PubChatApi.Attachment, (java.io.File?, String?) -> Unit) -> Unit,
-    onVoiceError: (String) -> Unit, onRetryPending: () -> Unit, onSend: () -> Unit) {
+    onVoiceError: (String) -> Unit, onRetryPending: () -> Unit, onSend: () -> Unit,
+    rejectedSendReason: String? = null, onDismissRejectedSend: (() -> Unit)? = null) {
     val listState = rememberChatTimelineState(space?.uid, messages.lastOrNull()?.let(::messageRowKey))
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -2625,7 +2677,9 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
                     modifier = Modifier.heightIn(min = 48.dp)) { Text("Отмена") }
             }
         }
-        if (messages.any { it.uid.startsWith("local:") && it.deliveryState == "uncertain" }) {
+        if (rejectedSendReason != null && onDismissRejectedSend != null) {
+            RejectedSendActions(rejectedSendReason, connection == "connected", onRetryPending, onDismissRejectedSend)
+        } else if (messages.any { it.uid.startsWith("local:") && it.deliveryState == "uncertain" }) {
             TextButton(onClick = onRetryPending, enabled = connection == "connected",
                 modifier = Modifier.fillMaxWidth()) {
                 Text("Нет подтверждения отправки · Повторить")
@@ -2782,6 +2836,8 @@ internal fun MessengerChatContent(
     onSend: () -> Unit,
     onAction: (String) -> Unit,
     onRetryPendingSend: (() -> Unit)? = null,
+    rejectedSendReason: String? = null,
+    onDismissRejectedSend: (() -> Unit)? = null,
 ) {
     val listState = rememberChatTimelineState(dialog?.partnerUid, messages.lastOrNull()?.let(::messageRowKey))
     val context = LocalContext.current
@@ -2922,7 +2978,7 @@ internal fun MessengerChatContent(
             it.senderUid == dialog?.partnerUid && !decryptedE2ee.containsKey(it.uid) }
         val needsStatusPanel = privacyExpanded || blocking || connection != "connected" ||
             directoryChanged || directoryBusy || pendingEncryptedLoading || pendingEncryptedIds.isNotEmpty() ||
-            onRetryPendingSend != null || error != null || e2eeReceiveError != null || undecrypted
+            onRetryPendingSend != null || rejectedSendReason != null || error != null || e2eeReceiveError != null || undecrypted
         if (needsStatusPanel) Column(Modifier.fillMaxWidth().heightIn(max = privacyHeight)
             .verticalScroll(rememberScrollState()).background(MaterialTheme.colorScheme.surface).testTag("dm-privacy-panel")) {
             if (privacyExpanded || connection != "connected") Text(
@@ -2973,7 +3029,10 @@ internal fun MessengerChatContent(
                     modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp)
                 ) { Text("Повторить сохранённую E2EE-отправку · " + frontId.take(8)) }
             }
-            onRetryPendingSend?.let { retry ->
+            if (rejectedSendReason != null && onDismissRejectedSend != null) {
+                RejectedSendActions(rejectedSendReason, sendEnabled && !pendingEncryptedLoading,
+                    onRetryPendingSend, onDismissRejectedSend)
+            } else onRetryPendingSend?.let { retry ->
                 TextButton(onClick = retry, enabled = sendEnabled && !pendingEncryptedLoading,
                     modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp)) {
                     Text("Повторить неподтверждённую отправку")
@@ -3249,18 +3308,22 @@ private fun NotificationContent(
     }
 }
 
-private data class RoomPendingSend(
-    val frontId: String,
-    val roomUid: String,
-    val text: String,
-    val replyUid: String?,
-    val status: String = "sending",
-    val draftSnapshot: DraftSnapshot? = null,
-    val replyContent: String? = null,
-    val replySenderName: String? = null,
-    val createdAt: String = java.time.Instant.now().toString(),
-    val attempt: Int = 0,
-)
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+internal fun RejectedSendActions(reason: String, retryEnabled: Boolean, onRetry: (() -> Unit)?, onDismiss: () -> Unit) {
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 12.dp)) {
+        Text("Отправка отклонена. Черновик сохранён.", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error)
+        Text(reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (onRetry != null) TextButton(onClick = onRetry, enabled = retryEnabled,
+                modifier = Modifier.heightIn(min = 48.dp)) { Text("Повторить отправку") }
+            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp).testTag("dismiss-rejected-send")) {
+                Text("Снять ожидание")
+            }
+        }
+    }
+}
 
 private fun mergeMessage(messages: List<PubChatApi.ChatMessage>, incoming: PubChatApi.ChatMessage): List<PubChatApi.ChatMessage> =
     mergeCanonicalMessage(messages, incoming)

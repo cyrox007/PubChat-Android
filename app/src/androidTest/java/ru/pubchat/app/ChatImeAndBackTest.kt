@@ -165,6 +165,10 @@ class ChatImeAndBackTest {
                                         "front-${++sequence}", peer, snap.text.trim(), draftSnapshot = snap))
                                 },
                                 onRetryPendingSend = pending?.takeIf { !it.sending }?.let { old -> { sends.begin(old); Unit } },
+                                rejectedSendReason = pending?.rejectionReason,
+                                onDismissRejectedSend = pending?.takeIf { it.rejectionReason != null }?.let { old ->
+                                    { sends.dismissRejected(peer, old.frontId); Unit }
+                                },
                             )
                         }
                     }
@@ -230,6 +234,83 @@ class ChatImeAndBackTest {
             assertNull(sends.get("a"))
         }
         screenshot("ux-r01-late-ack-draft")
+        compose.onNodeWithContentDescription("Отправить сообщение").performClick()
+        compose.runOnIdle {
+            assertTrue(sends.fail("front-3", ru.pubchat.app.core.realtime.SendFailure("Отправка запрещена", true), 1))
+        }
+        compose.onNodeWithText("Отправка отклонена. Черновик сохранён.").assertIsDisplayed()
+        compose.onNodeWithTag("chat-composer-input").performTextReplacement("Другой текст")
+        compose.onNodeWithTag("dismiss-rejected-send").performScrollTo().performClick()
+        compose.runOnIdle { assertNull(sends.get("a")); assertEquals("Другой текст", drafts.read("a")) }
+        compose.onNodeWithContentDescription("Отправить сообщение").performClick()
+        compose.runOnIdle {
+            assertEquals("front-4", sends.get("a")?.frontId)
+            assertFalse(sends.confirm("front-3", "a", drafts))
+            sends.uncertain("front-4", 1)
+        }
+        compose.onNodeWithTag("dismiss-rejected-send").assertDoesNotExist()
+        compose.onNodeWithText("Повторить неподтверждённую отправку").performClick()
+        compose.runOnIdle {
+            assertEquals("front-4", sends.get("a")?.frontId)
+            sends.fail("front-4", ru.pubchat.app.core.realtime.SendFailure("Поздний отказ", true), 2)
+        }
+        compose.onNodeWithTag("dismiss-rejected-send").assertDoesNotExist()
+        compose.runOnIdle {
+            assertTrue(sends.confirm("front-4", "a", drafts))
+            assertEquals("", drafts.read("a"))
+            assertEquals("Второй", drafts.read("b"))
+        }
+    }
+
+    @Test fun spaceConfirmedRejectionKeepsDraftAndUnknownRetryKeepsIdentity() {
+        val memory = ru.pubchat.app.core.DraftMemory(mutableStateMapOf())
+        val room = PubChatApi.SpaceSummary("space", "Тестовое пространство", null, null, null, "active", "member", null)
+        memory.write("space", "Черновик")
+        var pending by mutableStateOf(ru.pubchat.app.core.realtime.RoomPendingSend(
+            "room-1", "space", "Черновик", null, draftSnapshot = memory.snapshot("space"))
+            .begin().fail(ru.pubchat.app.core.realtime.SendFailure("Отправка отклонена сервером", true), 1))
+        var sequence = 1
+        compose.setContent {
+            PubChatTheme(darkTheme = false) {
+                val current = pending
+                val local = current?.let {
+                    PubChatApi.ChatMessage(uid = "local:${it.frontId}", frontId = it.frontId, content = it.text,
+                        senderUid = "owner", senderName = "Тест", createdAt = it.createdAt, contentType = "text",
+                        deliveryState = it.status)
+                }
+                SpaceChatContent(room, listOfNotNull(local), "owner", "connected", null,
+                    memory.read("space"), { memory.write("space", it) }, null, current?.status == "sending",
+                    {}, {}, {}, {}, { _, _, done -> done(null) }, { _, done -> done(null, null) },
+                    {}, { pending = pending?.begin() },
+                    onSend = {
+                        if (pending == null) pending = ru.pubchat.app.core.realtime.RoomPendingSend(
+                            "room-${++sequence}", "space", memory.read("space"), null,
+                            draftSnapshot = memory.snapshot("space")).begin()
+                    }, rejectedSendReason = current?.rejectionReason,
+                    onDismissRejectedSend = current?.takeIf { it.canDismiss }?.let { captured ->
+                        { if (pending?.frontId == captured.frontId && pending?.canDismiss == true) pending = null }
+                    })
+            }
+        }
+        compose.onNodeWithContentDescription("Отправка отклонена", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("dismiss-rejected-send").assertIsDisplayed()
+        compose.onNodeWithTag("chat-composer-input").performClick().performTextReplacement("Новая редакция")
+        compose.onNodeWithTag("dismiss-rejected-send").performClick()
+        compose.runOnIdle { assertNull(pending); assertEquals("Новая редакция", memory.read("space")) }
+        compose.onNodeWithContentDescription("Отправить сообщение").performClick()
+        compose.runOnIdle {
+            assertEquals("room-2", pending?.frontId)
+            pending = pending?.fail(ru.pubchat.app.core.realtime.SendFailure("Неизвестно"), 1)
+        }
+        compose.onNodeWithTag("dismiss-rejected-send").assertDoesNotExist()
+        compose.onNodeWithText("Нет подтверждения отправки · Повторить").performClick()
+        compose.runOnIdle {
+            assertEquals("room-2", pending?.frontId)
+            pending = pending?.fail(ru.pubchat.app.core.realtime.SendFailure("Отказ после неопределённой попытки", true), 2)
+            assertFalse(requireNotNull(pending).canDismiss)
+        }
+        compose.onNodeWithTag("dismiss-rejected-send").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Отправка не подтверждена", useUnmergedTree = true).assertExists()
     }
 
     private fun exerciseListAndNavigation(width: Int, fontScale: Float) {
