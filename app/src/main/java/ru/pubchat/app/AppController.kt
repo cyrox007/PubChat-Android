@@ -36,6 +36,8 @@ import ru.pubchat.app.core.push.FcmRegistration
 import ru.pubchat.app.core.realtime.MessengerRealtimeClient
 import ru.pubchat.app.core.realtime.SpaceRealtimeClient
 import ru.pubchat.app.core.realtime.RealtimeRetryPolicy
+import ru.pubchat.app.core.realtime.SendFailure
+import ru.pubchat.app.core.realtime.realtimeSendFailure
 import ru.pubchat.app.core.session.SessionStore
 import ru.pubchat.app.core.session.SessionBootstrap
 import java.util.concurrent.Executors
@@ -60,6 +62,7 @@ sealed interface AppState {
         val error: String? = null,
         val city: String? = null,
         val country: String? = null,
+        val personaUid: String,
     ) : AppState
 }
 
@@ -102,6 +105,7 @@ class AppController(context: Context) {
         val onMessage: (PubChatApi.ChatMessage) -> Unit,
         val onConnection: (String) -> Unit,
         val onError: (String) -> Unit,
+        val onSendFailed: (String, SendFailure) -> Unit,
     )
 
     private data class MessengerSubscription(
@@ -115,7 +119,7 @@ class AppController(context: Context) {
         val onConnection: (String) -> Unit,
         val onError: (String) -> Unit,
         val onSendConfirmed: (String, String) -> Unit,
-        val onSendFailed: (String, String) -> Unit,
+        val onSendFailed: (String, SendFailure) -> Unit,
     )
 
     // Owned by Android main thread. Epochs prevent a stale ticket/socket from
@@ -507,9 +511,9 @@ class AppController(context: Context) {
             runCatching { authenticated { api.activatePersona(personaUid) } }
                 .onSuccess { identity ->
                     main.post {
-                        if (identity.accountUid == current.accountUid) {
+                        if (identity.accountUid == current.accountUid && identity.personaUid == personaUid) {
                             onDone(identity.toSignedIn(current.spaces), null)
-                        } else onDone(null, "Сервер вернул другой Account")
+                        } else onDone(null, "Сервер вернул другой Account/Persona")
                     }
                 }
                 .onFailure { error -> main.post { onDone(null, humanMessage(error)) } }
@@ -571,9 +575,10 @@ class AppController(context: Context) {
         onMessage: (PubChatApi.ChatMessage) -> Unit,
         onConnection: (String) -> Unit,
         onError: (String) -> Unit,
+        onSendFailed: (String, SendFailure) -> Unit,
     ) {
         closeSpace()
-        spaceSubscription = SpaceSubscription(spaceUid, onReady, onInitialMessages, onMessage, onConnection, onError)
+        spaceSubscription = SpaceSubscription(spaceUid, onReady, onInitialMessages, onMessage, onConnection, onError, onSendFailed)
         spaceRetries = 0
         connectSpace(spaceEpoch, initial = true)
     }
@@ -621,7 +626,7 @@ class AppController(context: Context) {
                     client = SpaceRealtimeClient(
                         onFrame = { frame -> main.post {
                             if (epoch == spaceEpoch && realtime === client) {
-                                handleSpaceFrame(frame, target.onInitialMessages, target.onMessage, target.onError)
+                                handleSpaceFrame(frame, target.onInitialMessages, target.onMessage, target.onError, target.onSendFailed)
                             }
                         } },
                         onState = { status -> main.post {
@@ -691,7 +696,7 @@ class AppController(context: Context) {
         onConnection: (String) -> Unit,
         onError: (String) -> Unit,
         onSendConfirmed: (String, String) -> Unit,
-        onSendFailed: (String, String) -> Unit,
+        onSendFailed: (String, SendFailure) -> Unit,
     ) {
         closeMessenger()
         messengerSubscription = MessengerSubscription(
@@ -744,18 +749,11 @@ class AppController(context: Context) {
                                 "message_read" -> frame.optString("message_uid").takeIf { it.isNotBlank() }?.let(target.onRead)
                                 "status_update" -> target.onStatuses(parseStatuses(frame.optJSONObject("statuses")))
                                 "rate_limited" -> target.onError("Слишком много сообщений подряд")
-                                "duplicate_ignored", "duplicate_pending" -> frame.optString("frontId").takeIf { it.isNotBlank() }?.let {
-                                    target.onSendFailed(it, "Повтор обнаружен сервером. Проверьте историю перед повторной отправкой.")
-                                }
-                                "error" -> {
-                                    val reason = when (frame.optString("error_type")) {
-                                        "dm_not_allowed" -> "Личные сообщения этому человеку недоступны"
-                                        "conversation_requires_e2ee" -> "Для этого диалога требуется E2EE"
-                                        else -> "Messenger действие не выполнено"
-                                    }
+                                "duplicate_ignored", "duplicate_pending", "error" -> {
+                                    val failure = realtimeSendFailure(frame.optString("type"), frame.optString("error_type"))
                                     frame.optString("frontId").takeIf { it.isNotBlank() }?.let {
-                                        target.onSendFailed(it, reason)
-                                    } ?: target.onError(reason)
+                                        target.onSendFailed(it, failure)
+                                    } ?: target.onError(failure.message)
                                 }
                             }
                         } },
@@ -809,10 +807,10 @@ class AppController(context: Context) {
         peerUid: String,
         content: String,
         frontId: String,
-        onResult: (Boolean, String?) -> Unit,
+        onResult: (Boolean, SendFailure?) -> Unit,
     ) {
         if (content.isBlank() || frontId.isBlank()) {
-            onResult(false, "Введите сообщение и идентификатор отправки")
+            onResult(false, SendFailure("Введите сообщение и идентификатор отправки", true))
             return
         }
         val currentEpoch = messengerEpoch
@@ -824,14 +822,14 @@ class AppController(context: Context) {
                         if (currentEpoch != messengerEpoch || messengerSubscription !== currentSubscription ||
                             currentSubscription?.activePeerUid != peerUid || messengerStatus != "connected"
                         ) {
-                            onResult(false, "Диалог изменился или соединение прервалось. Повторите отправку.")
+                            onResult(false, SendFailure("Диалог изменился или соединение прервалось. Повторите отправку.", true))
                         } else {
                             val queued = messengerRealtime?.sendMessage(peerUid, content, frontId) == true
-                            onResult(queued, if (queued) null else "Соединение ещё не готово. Сообщение не отправлено.")
+                            onResult(queued, if (queued) null else SendFailure("Соединение ещё не готово. Сообщение не отправлено.", true))
                         }
                     }
                 }
-                .onFailure { error -> main.post { onResult(false, messengerEncryptionError(error)) } }
+                .onFailure { error -> main.post { onResult(false, SendFailure(messengerEncryptionError(error), true)) } }
         }
     }
 
@@ -861,30 +859,31 @@ class AppController(context: Context) {
         peerUid: String,
         content: String,
         frontId: String,
-        onResult: (Boolean, String?) -> Unit,
+        onResult: (Boolean, SendFailure?) -> Unit,
     ) {
         if (frontId.isBlank()) {
-            onResult(false, "Не указан идентификатор E2EE-отправки")
+            onResult(false, SendFailure("Не указан идентификатор E2EE-отправки", true))
             return
         }
-        val epoch = messengerEpoch
-        val subscription = messengerSubscription
         executor.execute {
+            // Never discard an ID whose durable E2EE state exists or is uncertain.
+            var knownNoBatch = false
             runCatching {
+                val device = cryptoDeviceStore.read(ownerUid)
+                if (device == null) knownNoBatch = true
+                val local = requireNotNull(device) { "Ключи устройства не подготовлены" }
+                val pendingExists = e2eeSessionStore.hasPendingBatch(ownerUid, local.deviceUid, frontId)
+                knownNoBatch = !pendingExists
                 val policy = authenticated { api.messengerEncryption(peerUid) }
                 ru.pubchat.app.core.network.requireE2eeDeliveryPolicy(policy)
-                val local = requireNotNull(cryptoDeviceStore.read(ownerUid)) {
-                    "Ключи устройства не подготовлены"
-                }
                 val loader = ru.pubchat.app.core.network.E2eeTrustedDirectoryLoader(
                     api, cryptoDeviceStore, peerDirectoryTrustStore)
                 val verified = authenticated { loader.load(ownerUid, peerUid) }
                 // A frontId is never re-encrypted: use an already committed batch
                 // on retry, even after a process restart.
-                val pendingExists = e2eeSessionStore.hasPendingBatch(
-                    ownerUid, local.deviceUid, frontId)
                 if (!pendingExists) {
                     require(content.isNotBlank()) { "Нет сохранённого E2EE-пакета для восстановления" }
+                    knownNoBatch = false // durable transition may have begun even if it throws
                     e2eeSessionStore.bootstrapAndPrepareBatch(
                         ownerUid, local.deviceUid, local, verified, frontId,
                         content.trim().toByteArray(Charsets.UTF_8))
@@ -900,13 +899,16 @@ class AppController(context: Context) {
                 }
             }.onSuccess {
                 main.post {
-                    if (epoch == messengerEpoch && messengerSubscription === subscription &&
-                        subscription?.activePeerUid == peerUid) onResult(true, null)
+                    // A verified HTTP ACK belongs to the captured send, not to
+                    // whichever conversation is currently visible. The shell
+                    // applies it to its exact identity/peer/frontId memory.
+                    if (!closed) onResult(true, null)
                 }
             }.onFailure { error ->
                 main.post {
-                    if (epoch == messengerEpoch) onResult(false,
-                        "E2EE: " + (error.message ?: "Отправка не подтверждена, повторите с тем же пакетом"))
+                    if (!closed) onResult(false, SendFailure(
+                        "E2EE: " + (error.message ?: "Отправка не подтверждена, повторите с тем же пакетом"),
+                        knownNoBatch))
                 }
             }
         }
@@ -1298,15 +1300,22 @@ class AppController(context: Context) {
         }
     }
 
-    fun replyRoomMessage(messageUid: String, content: String, frontId: String = java.util.UUID.randomUUID().toString(), onDone: (PubChatApi.ChatMessage?, String?) -> Unit) {
+    fun replyRoomMessage(messageUid: String, content: String, frontId: String = java.util.UUID.randomUUID().toString(), onDone: (PubChatApi.ChatMessage?, SendFailure?) -> Unit) {
         if (content.isBlank()) {
-            onDone(null, "Введите текст ответа")
+            onDone(null, SendFailure("Введите текст ответа", true))
             return
         }
         executor.execute {
             runCatching { authenticated { api.replySpaceMessage(messageUid, content, frontId) } }
                 .onSuccess { saved -> main.post { onDone(saved, null) } }
-                .onFailure { error -> main.post { onDone(null, humanMessage(error)) } }
+                .onFailure { error -> main.post {
+                    // Only explicit pre-persistence HTTP errors of the reply endpoint.
+                    val definitive = error is PubChatApi.ApiFailure &&
+                        (error.code == 422 || (error.code in setOf(400, 401, 403, 404, 409) &&
+                            error.message in setOf("message_deleted", "message_not_found", "invalid_account",
+                                "space_access_required", "capability_restricted", "reply_target_unavailable")))
+                    onDone(null, SendFailure(humanMessage(error), definitive))
+                } }
         }
     }
 
@@ -1774,6 +1783,7 @@ class AppController(context: Context) {
         onInitialMessages: (List<PubChatApi.ChatMessage>) -> Unit,
         onMessage: (PubChatApi.ChatMessage) -> Unit,
         onError: (String) -> Unit,
+        onSendFailed: (String, SendFailure) -> Unit,
     ) {
         when (frame.optString("type")) {
             "initial_data" -> {
@@ -1785,7 +1795,11 @@ class AppController(context: Context) {
             }
             "message" -> parseMessage(frame)?.let(onMessage)
             "rate_limited" -> onError("Слишком много сообщений подряд")
-            "error" -> onError("Realtime действие не выполнено")
+            "error", "duplicate_pending", "duplicate_ignored" -> {
+                val failure = realtimeSendFailure(frame.optString("type"), frame.optString("error_type"))
+                frame.optString("frontId").takeIf { it.isNotBlank() }?.let { onSendFailed(it, failure) }
+                    ?: onError(failure.message)
+            }
         }
     }
 
@@ -1835,7 +1849,7 @@ class AppController(context: Context) {
         avatar = avatar,
         socialIntent = socialIntent,
         spaces = spaces,
-        city = city, country = country,
+        city = city, country = country, personaUid = personaUid,
     )
 
     private fun parseMessage(json: JSONObject): PubChatApi.ChatMessage? = parseChatMessage(json)

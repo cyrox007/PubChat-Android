@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -68,7 +69,7 @@ internal fun RoomMessageCard(
     // TalkBack exposes the same labelled actions.
     var replyMenuOpen by remember(message.uid) { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().testTag("chat-bubble-${message.uid}"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = if (own) Arrangement.End else Arrangement.Start,
     ) {
@@ -92,14 +93,14 @@ internal fun RoomMessageCard(
                 bottomStart = if (own) 16.dp else 5.dp,
                 bottomEnd = if (own) 5.dp else 16.dp,
             ),
-            color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+            color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
             contentColor = MaterialTheme.colorScheme.onSurface,
-            tonalElevation = 1.dp,
-            shadowElevation = 1.dp,
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
         ) {
             Column(
-                Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 if (!own) {
                     Row(
@@ -174,8 +175,8 @@ internal fun RoomMessageCard(
                     if (message.content.isNotBlank() &&
                         message.attachments.none { it.url == message.content }) {
                         Text(message.content,
-                            style = MaterialTheme.typography.bodyMedium,
-                            lineHeight = 20.sp,
+                            style = MaterialTheme.typography.bodyLarge,
+                            lineHeight = 22.sp,
                         )
                     }
                 }
@@ -190,14 +191,16 @@ internal fun RoomMessageCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (own) {
-                        Text(
-                            if (message.isRead) "✓✓" else "✓",
-                            modifier = Modifier.semantics {
-                                contentDescription = if (message.isRead) "Прочитано" else "Отправлено"
-                            },
+                        Spacer(Modifier.width(4.dp))
+                        val (mark, label) = if (message.uid.startsWith("local:")) when (message.deliveryState) {
+                            "rejected" -> "!" to "Отправка отклонена"
+                            "uncertain" -> "?" to "Отправка не подтверждена"
+                            else -> "…" to "Отправляется"
+                        } else if (message.isRead) "✓✓" to "Прочитано" else "✓" to "Отправлено"
+                        Text(mark, modifier = Modifier.semantics { contentDescription = label },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                            color = if (message.uid.startsWith("local:")) MaterialTheme.colorScheme.onSurfaceVariant
+                                else MaterialTheme.colorScheme.primary)
                     }
                 }
             }

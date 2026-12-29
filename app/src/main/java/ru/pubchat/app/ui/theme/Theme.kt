@@ -18,7 +18,7 @@ import androidx.compose.ui.graphics.Color
 // Disable wallpaper-derived Material You colors so the brand stays consistent.
 private val light = lightColorScheme(
     primary = Color(0xFF6045F6),
-    tertiary = Color(0xFF16A46C),
+    tertiary = Color(0xFF08794B),
     onPrimary = Color.White,
     primaryContainer = Color(0xFFEDE9FF),
     secondaryContainer = Color(0xFFEDE9FF),
@@ -32,7 +32,7 @@ private val light = lightColorScheme(
     surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xFFFBFCFF),
     surfaceContainer = Color.White, surfaceContainerHigh = Color(0xFFF1F3FC), surfaceContainerHighest = Color(0xFFE7EAF6),
     inverseSurface = Color(0xFF191F35), inverseOnSurface = Color(0xFFF4F6FF), inversePrimary = Color(0xFFA596FF),
-    tertiaryContainer = Color(0xFFE6F9F0), onTertiaryContainer = Color(0xFF16A46C), onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFE6F9F0), onTertiaryContainer = Color(0xFF08794B), onTertiary = Color.White,
     onBackground = Color(0xFF111936),
     surface = Color.White,
     onSurface = Color(0xFF111936),
