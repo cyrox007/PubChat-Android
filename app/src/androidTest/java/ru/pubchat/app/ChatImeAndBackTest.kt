@@ -99,6 +99,100 @@ class ChatImeAndBackTest {
     @Test fun listAndNavigation360() = exerciseListAndNavigation(360, 1f)
     @Test fun listAndNavigation412LargeText() = exerciseListAndNavigation(412, 1.3f)
 
+    @Test fun lateAckAcrossRealDialogNavigationAndCompactPrivacy() {
+        val drafts = ru.pubchat.app.core.DraftMemory(mutableStateMapOf())
+        val sends = ru.pubchat.app.core.realtime.PendingMessengerBook(mutableStateMapOf())
+        val dialogs = listOf(
+            PubChatApi.DialogSummary("a", "Анна", "anna", null, null, null, 0),
+            PubChatApi.DialogSummary("b", "Дмитрий", "dmitry", null, null, null, 0),
+        )
+        val encryption = MessengerEncryptionStatus(ConversationSystemPolicy.OPTIONAL, ConversationEffectiveMode.PLAINTEXT, false)
+        var active by mutableStateOf<String?>("a")
+        var sequence = 0
+        compose.setContent {
+            PubChatTheme(darkTheme = false) {
+                NestedBackHandler(enabled = active != null) { active = null }
+                Scaffold(topBar = { PubChatSectionHeader(
+                    dialogs.firstOrNull { it.partnerUid == active }?.displayName ?: "Чаты", "В эфире",
+                    onBack = if (active != null) ({ active = null }) else null) }) { padding ->
+                    Box(Modifier.chatViewportInsets(padding).pubChatBackdrop()) {
+                        val peer = active
+                        if (peer == null) {
+                            MessengerListContent(dialogs, false, null, emptyMap(), "", {}, false, {},
+                                androidx.compose.foundation.lazy.rememberLazyListState(),
+                                onOpen = { active = it.partnerUid }, onReload = {})
+                        } else {
+                            val pending = sends.get(peer)
+                            MessengerChatContent(
+                                onCall = {}, dialog = dialogs.first { it.partnerUid == peer },
+                                messages = emptyList(), decryptedE2ee = emptyMap(),
+                                onEncryptedPreview = { _, done -> done(null, null) }, e2eeReceiveError = null,
+                                onRetryE2ee = {}, pendingEncryptedIds = emptyList(),
+                                pendingEncryptedLoading = false, onRetryPendingEncrypted = {},
+                                currentAccountUid = "owner", connection = "connected", error = null,
+                                encryption = encryption, encryptionLoading = false, encryptionError = null,
+                                sending = pending?.sending == true, onEncryptionRetry = {}, directoryStatus = null,
+                                directoryBusy = false, directoryChanged = false, onCheckDirectory = {},
+                                onAcknowledgeDirectory = {}, onSaveAttachment = { _, _, done -> done(null) },
+                                onPreviewAttachment = { _, done -> done(null, null) }, onEncryptedAttach = {},
+                                draft = drafts.read(peer), onDraft = { drafts.write(peer, it) },
+                                selectedUid = null, onSelect = {}, actionMode = null, actionDraft = "",
+                                onActionMode = {}, onActionDraft = {}, onAction = {},
+                                onSend = {
+                                    val snap = drafts.snapshot(peer)
+                                    sends.begin(pending ?: ru.pubchat.app.core.realtime.PendingMessengerSend(
+                                        "front-${++sequence}", peer, snap.text.trim(), draftSnapshot = snap))
+                                },
+                                onRetryPendingSend = pending?.takeIf { !it.sending }?.let { old -> { sends.begin(old); Unit } },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("dm-privacy-status").assertIsDisplayed()
+        compose.onNodeWithText("Обычный чат · без E2EE").assertIsDisplayed()
+        compose.onNodeWithText("Проверить ключи устройств").assertDoesNotExist()
+        screenshot("ux-r01-privacy-collapsed")
+        compose.onNodeWithTag("dm-privacy-toggle").performClick()
+        compose.onNodeWithText("Проверить ключи устройств").assertExists()
+        screenshot("ux-r01-privacy-expanded")
+        pressBack()
+        compose.onNodeWithText("Проверить ключи устройств").assertDoesNotExist()
+        compose.onNodeWithTag("chat-composer-input").performClick().performTextInput("Первый")
+        compose.onNodeWithContentDescription("Отправить сообщение").performClick()
+        compose.onNodeWithContentDescription("Назад").performClick()
+        compose.onNodeWithText("Дмитрий").performClick()
+        compose.onNodeWithTag("chat-composer-input").performClick().performTextInput("Второй")
+        compose.runOnIdle {
+            assertTrue(sends.confirm("front-1", "a", drafts))
+            assertEquals("", drafts.read("a"))
+            assertEquals("Второй", drafts.read("b"))
+        }
+        compose.onNodeWithContentDescription("Назад").performClick()
+        compose.onNodeWithText("Анна").performClick()
+        compose.onNodeWithTag("chat-composer-input").assertIsDisplayed()
+        compose.onNodeWithTag("chat-composer-input").performClick().performTextInput("Повтор")
+        compose.onNodeWithContentDescription("Отправить сообщение").performClick()
+        compose.runOnIdle { sends.uncertain("front-2") }
+        compose.onNodeWithText("Повторить неподтверждённую отправку").performClick()
+        compose.runOnIdle {
+            assertEquals("front-2", sends.get("a")?.frontId)
+            sends.uncertain("front-2")
+        }
+        compose.onNodeWithTag("chat-composer-input").performTextReplacement("Новая правка")
+        compose.onNodeWithContentDescription("Назад").performClick()
+        compose.runOnIdle { assertTrue(sends.confirm("front-2", "a", drafts)) }
+        compose.onNodeWithText("Анна").performClick()
+        compose.onNodeWithTag("chat-composer-input").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals("Новая правка", drafts.read("a"))
+            assertEquals("Второй", drafts.read("b"))
+            assertNull(sends.get("a"))
+        }
+        screenshot("ux-r01-late-ack-draft")
+    }
+
     private fun exerciseListAndNavigation(width: Int, fontScale: Float) {
         val dialogs = listOf(
             PubChatApi.DialogSummary("fixture-a", "Анна — тест", "anna", null, "Макеты готовы", null, 2),

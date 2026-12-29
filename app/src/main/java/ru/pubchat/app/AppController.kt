@@ -60,6 +60,7 @@ sealed interface AppState {
         val error: String? = null,
         val city: String? = null,
         val country: String? = null,
+        val personaUid: String,
     ) : AppState
 }
 
@@ -507,9 +508,9 @@ class AppController(context: Context) {
             runCatching { authenticated { api.activatePersona(personaUid) } }
                 .onSuccess { identity ->
                     main.post {
-                        if (identity.accountUid == current.accountUid) {
+                        if (identity.accountUid == current.accountUid && identity.personaUid == personaUid) {
                             onDone(identity.toSignedIn(current.spaces), null)
-                        } else onDone(null, "Сервер вернул другой Account")
+                        } else onDone(null, "Сервер вернул другой Account/Persona")
                     }
                 }
                 .onFailure { error -> main.post { onDone(null, humanMessage(error)) } }
@@ -867,8 +868,6 @@ class AppController(context: Context) {
             onResult(false, "Не указан идентификатор E2EE-отправки")
             return
         }
-        val epoch = messengerEpoch
-        val subscription = messengerSubscription
         executor.execute {
             runCatching {
                 val policy = authenticated { api.messengerEncryption(peerUid) }
@@ -900,12 +899,14 @@ class AppController(context: Context) {
                 }
             }.onSuccess {
                 main.post {
-                    if (epoch == messengerEpoch && messengerSubscription === subscription &&
-                        subscription?.activePeerUid == peerUid) onResult(true, null)
+                    // A verified HTTP ACK belongs to the captured send, not to
+                    // whichever conversation is currently visible. The shell
+                    // applies it to its exact identity/peer/frontId memory.
+                    if (!closed) onResult(true, null)
                 }
             }.onFailure { error ->
                 main.post {
-                    if (epoch == messengerEpoch) onResult(false,
+                    if (!closed) onResult(false,
                         "E2EE: " + (error.message ?: "Отправка не подтверждена, повторите с тем же пакетом"))
                 }
             }
@@ -1835,7 +1836,7 @@ class AppController(context: Context) {
         avatar = avatar,
         socialIntent = socialIntent,
         spaces = spaces,
-        city = city, country = country,
+        city = city, country = country, personaUid = personaUid,
     )
 
     private fun parseMessage(json: JSONObject): PubChatApi.ChatMessage? = parseChatMessage(json)

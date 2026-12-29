@@ -33,6 +33,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.platform.LocalDensity
 import ru.pubchat.app.core.DraftMemory
+import ru.pubchat.app.core.DraftIdentity
+import ru.pubchat.app.core.DraftSnapshot
+import ru.pubchat.app.core.unreadAfterMessage
+import ru.pubchat.app.core.realtime.PendingMessengerBook
+import androidx.compose.runtime.key
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -163,7 +168,17 @@ fun PubChatApp(controller: AppController, deepLink: PubChatDeepLink? = null, onD
             onLogin = { identifier, password, done -> controller.login(identifier, password) { state = it; done() } },
             onRegister = { handle, name, email, password, intent, done -> controller.register(handle, name, email, password, intent) { state = it; done() } },
         )
-        is AppState.SignedIn -> AuthenticatedShell(current, controller, deepLink, onDeepLinkConsumed, incomingAction, onCallActionConsumed) { state = it }
+        is AppState.SignedIn -> {
+            // Keep only the signed-in account's session memory; distinct immutable Personas
+            // have separate drafts/pending records even if a handle is renamed.
+            val scopes = remember(current.accountUid) { linkedMapOf<DraftIdentity, ChatDraftScope>() }
+            val identity = DraftIdentity(current.accountUid, current.personaUid)
+            val firstSection = if (scopes.isEmpty()) AppSection.SPACES else AppSection.PROFILE
+            val memory = scopes.getOrPut(identity) { ChatDraftScope() }
+            key(identity) {
+                AuthenticatedShell(current, controller, memory, firstSection, deepLink, onDeepLinkConsumed, incomingAction, onCallActionConsumed) { state = it }
+            }
+        }
     }
 }
 
@@ -489,9 +504,18 @@ private fun AuthScreen(
     }
 }
 
+private class ChatDraftScope {
+    val rooms = DraftMemory(mutableStateMapOf())
+    val messenger = DraftMemory(mutableStateMapOf())
+    val dmSends = PendingMessengerBook(mutableStateMapOf())
+    val roomSends = mutableStateMapOf<String, RoomPendingSend>()
+}
+
 @Composable
-private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppController, deepLink: PubChatDeepLink?, onDeepLinkConsumed: () -> Unit, incomingAction: IncomingCallAction?, onCallActionConsumed: () -> Unit, onState: (AppState) -> Unit) {
-    var section by remember { mutableStateOf(AppSection.SPACES) }
+private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppController, memory: ChatDraftScope, firstSection: AppSection, deepLink: PubChatDeepLink?, onDeepLinkConsumed: () -> Unit, incomingAction: IncomingCallAction?, onCallActionConsumed: () -> Unit, onState: (AppState) -> Unit) {
+    var section by remember { mutableStateOf(firstSection) }
+    val shellAlive = remember { AtomicBoolean(true) }
+    val sendScope = rememberCoroutineScope()
     var people by remember { mutableStateOf<List<PubChatApi.PersonSummary>>(emptyList()) }
     var peopleLoading by remember { mutableStateOf(false) }
     var peopleError by remember { mutableStateOf<String?>(null) }
@@ -518,12 +542,11 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var activeSpace by remember { mutableStateOf<PubChatApi.SpaceSummary?>(null) }
     var showRoomPanel by remember { mutableStateOf(false) }
     var roomReply by remember { mutableStateOf<PubChatApi.ChatMessage?>(null) }
-    var roomReplySending by remember { mutableStateOf(false) }
-    var roomPending by remember { mutableStateOf<RoomPendingSend?>(null) }
+    val roomPending = activeSpace?.uid?.let { memory.roomSends[it] }
     var messages by remember { mutableStateOf<List<PubChatApi.ChatMessage>>(emptyList()) }
     var connection by remember { mutableStateOf("idle") }
     var chatError by remember { mutableStateOf<String?>(null) }
-    val roomDrafts = remember(state.accountUid, state.handle) { DraftMemory(mutableStateMapOf()) }
+    val roomDrafts = memory.rooms
     var draft by roomDrafts.forTarget { activeSpace?.uid }
 
     var dialogs by remember { mutableStateOf<List<PubChatApi.DialogSummary>>(emptyList()) }
@@ -535,13 +558,14 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var e2eeDecrypted by remember { mutableStateOf<Map<String, Map<String, E2eeInboundPayload>>>(emptyMap()) }
     var e2eeReceiveError by remember { mutableStateOf<String?>(null) }
     var onlineStatuses by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
-    val messengerDrafts = remember(state.accountUid, state.handle) { DraftMemory(mutableStateMapOf()) }
+    val messengerDrafts = memory.messenger
     var dmDraft by messengerDrafts.forTarget { activeDialog?.partnerUid }
-    var dialogQuery by remember(state.accountUid, state.handle) { mutableStateOf("") }
-    var unreadDialogOnly by remember(state.accountUid, state.handle) { mutableStateOf(false) }
+    var dialogQuery by remember(state.accountUid, state.personaUid) { mutableStateOf("") }
+    var unreadDialogOnly by remember(state.accountUid, state.personaUid) { mutableStateOf(false) }
     val dialogListState = rememberLazyListState()
-    var dmSending by remember { mutableStateOf(false) }
-    var dmPending by remember { mutableStateOf<PendingMessengerSend?>(null) }
+    val dmPending = memory.dmSends.get(activeDialog?.partnerUid)
+    val dmOtherBusy = remember { mutableStateMapOf<String, Boolean>() }
+    val dmSending = dmPending?.sending == true || activeDialog?.partnerUid?.let { dmOtherBusy[it] == true } == true
     var durableE2eePending by remember { mutableStateOf<List<String>>(emptyList()) }
     var durableE2eeLoading by remember { mutableStateOf(false) }
     var dmEncryption by remember { mutableStateOf<MessengerEncryptionStatus?>(null) }
@@ -577,7 +601,23 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var birthdayRemindersBusy by remember { mutableStateOf(false) }
     var birthdayRemindersError by remember { mutableStateOf<String?>(null) }
 
+    fun isActiveDialog(peer: String): Boolean =
+        shellAlive.get() && section == AppSection.MESSENGER_CHAT && activeDialog?.partnerUid == peer
+
+    fun closeMessengerForNavigation() {
+        memory.dmSends.disconnectPlain()
+        controller.closeMessenger()
+    }
+
+    fun closeSpaceForNavigation() {
+        activeSpace?.uid?.let { uid ->
+            memory.roomSends[uid]?.let { memory.roomSends[uid] = it.copy(status = "uncertain") }
+        }
+        controller.closeSpace()
+    }
+
     DisposableEffect(controller, lifecycleOwner) {
+        shellAlive.set(true)
         val onStatus: (String, String?, String) -> Unit = { phase, peer, mode ->
             callPhase = phase
             if (peer != null) callPeer = peer
@@ -605,12 +645,13 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         foreground = AppVisibleSpace.foreground
         controller.connectCalls(onStatus)
         onDispose {
+            shellAlive.set(false)
             AppVisibleSpace.foreground = false
             AppVisibleSpace.spaceUid = null
             lifecycleOwner.lifecycle.removeObserver(observer)
             controller.disconnectCalls()
-            controller.closeSpace()
-            controller.closeMessenger()
+            closeSpaceForNavigation()
+            closeMessengerForNavigation()
         }
     }
 
@@ -797,89 +838,98 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         }
     }
 
+    fun roomLocalMessage(pending: RoomPendingSend) = PubChatApi.ChatMessage(
+        uid = "local:${pending.frontId}", frontId = pending.frontId, content = pending.text,
+        senderUid = state.accountUid, senderName = state.displayName,
+        createdAt = pending.createdAt, contentType = "text",
+        replyToUid = pending.replyUid, replyContent = pending.replyContent,
+        replySenderName = pending.replySenderName, deliveryState = pending.status,
+    )
+
+    fun confirmRoom(pending: RoomPendingSend) {
+        if (memory.roomSends[pending.roomUid]?.frontId != pending.frontId) return
+        val cleared = pending.draftSnapshot?.let { roomDrafts.clearIfUnchanged(pending.roomUid, it) } == true
+        memory.roomSends.remove(pending.roomUid)
+        if (shellAlive.get() && activeSpace?.uid == pending.roomUid && section == AppSection.SPACE) {
+            if (cleared && roomReply?.uid == pending.replyUid) roomReply = null
+            chatError = null
+        }
+    }
+
     fun openSpace(space: PubChatApi.SpaceSummary) {
-        roomPending = null
-        roomReplySending = false
+        closeSpaceForNavigation()
         roomReply = null
         showRoomPanel = false
-        controller.closeMessenger()
+        closeMessengerForNavigation()
         section = AppSection.SPACE
         activeSpace = space
-        messages = emptyList()
+        messages = memory.roomSends[space.uid]?.let { listOf(roomLocalMessage(it)) }.orEmpty()
         chatError = null
         connection = "connecting"
         controller.openSpace(
             space.uid,
-            onReady = { activeSpace = it },
+            onReady = { if (activeSpace?.uid == space.uid) activeSpace = it },
             onInitialMessages = { history ->
-                val unsaved = messages.filter { it.uid.startsWith("local:") }
-                messages = history + unsaved.filterNot { local -> history.any { isSameMessage(it, local) } }
-                val pending = roomPending
-                if (pending != null && history.any { it.frontId == pending.frontId }) {
-                    if (draft == pending.text) draft = ""
-                    if (roomReply?.uid == pending.replyUid) roomReply = null
-                    roomPending = null
-                    roomReplySending = false
+                if (activeSpace?.uid == space.uid) {
+                    val unsaved = messages.filter { it.uid.startsWith("local:") }
+                    messages = history + unsaved.filterNot { local -> history.any { isSameMessage(it, local) } }
+                    memory.roomSends[space.uid]?.let { pending ->
+                        if (history.any { it.senderUid == state.accountUid && it.frontId == pending.frontId }) confirmRoom(pending)
+                    }
                 }
             },
             onMessage = { incoming ->
-                messages = mergeMessage(messages, incoming)
-                val pending = roomPending
-                if (pending != null && incoming.frontId == pending.frontId &&
-                    activeSpace?.uid == pending.roomUid && !incoming.uid.startsWith("local:")) {
-                    if (draft == pending.text) draft = ""
-                    if (roomReply?.uid == pending.replyUid) roomReply = null
-                    roomPending = null
-                    roomReplySending = false
-                    chatError = null
-                }
+                if (activeSpace?.uid == space.uid) messages = mergeMessage(messages, incoming)
+                val pending = memory.roomSends[space.uid]
+                if (pending != null && incoming.senderUid == state.accountUid &&
+                    incoming.frontId == pending.frontId && !incoming.uid.startsWith("local:")) confirmRoom(pending)
             },
             onConnection = {
-                connection = it
+                if (activeSpace?.uid == space.uid) connection = it
                 if (it == "disconnected" || it == "reconnecting") {
-                    roomPending?.let { pending ->
-                        roomPending = pending.copy(status = "uncertain")
-                        messages = messages.map { message ->
+                    memory.roomSends[space.uid]?.let { pending ->
+                        memory.roomSends[space.uid] = pending.copy(status = "uncertain")
+                        if (activeSpace?.uid == space.uid) messages = messages.map { message ->
                             if (message.frontId == pending.frontId && message.uid.startsWith("local:"))
-                                message.copy(deliveryState = "uncertain")
-                            else message
+                                message.copy(deliveryState = "uncertain") else message
                         }
                     }
                 }
             },
-            onError = { chatError = it },
+            onError = { if (activeSpace?.uid == space.uid) chatError = it },
         )
     }
 
     fun sendPendingRoom(pending: RoomPendingSend) {
-        if (activeSpace?.uid != pending.roomUid || roomPending?.frontId != pending.frontId) return
-        roomPending = pending.copy(status = "sending")
+        if (activeSpace?.uid != pending.roomUid || memory.roomSends[pending.roomUid]?.frontId != pending.frontId) return
+        val attempt = (memory.roomSends[pending.roomUid]?.attempt ?: 0) + 1
+        memory.roomSends[pending.roomUid] = pending.copy(status = "sending", attempt = attempt)
         messages = messages.map { item ->
             if (item.frontId == pending.frontId && item.uid.startsWith("local:"))
                 item.copy(deliveryState = "sending") else item
         }
         fun markUncertain(reason: String?) {
-            if (roomPending?.frontId == pending.frontId) {
-                roomPending = pending.copy(status = "uncertain")
-                messages = messages.map { item ->
-                    if (item.frontId == pending.frontId && item.uid.startsWith("local:"))
-                        item.copy(deliveryState = "uncertain") else item
+            val current = memory.roomSends[pending.roomUid]
+            if (current != null && current.frontId == pending.frontId && current.attempt == attempt) {
+                memory.roomSends[pending.roomUid] = current.copy(status = "uncertain")
+                if (shellAlive.get() && activeSpace?.uid == pending.roomUid && section == AppSection.SPACE) {
+                    messages = messages.map { item ->
+                        if (item.frontId == pending.frontId && item.uid.startsWith("local:"))
+                            item.copy(deliveryState = "uncertain") else item
+                    }
+                    chatError = reason ?: "Нет подтверждения сервера. Проверьте историю или повторите с тем же ID."
                 }
-                chatError = reason ?: "Нет подтверждения сервера. Проверьте историю или повторите с тем же ID."
             }
         }
+        sendScope.launch {
+            delay(25_000)
+            if (memory.roomSends[pending.roomUid]?.status == "sending") markUncertain(null)
+        }
         if (pending.replyUid != null) {
-            roomReplySending = true
             controller.replyRoomMessage(pending.replyUid, pending.text, pending.frontId) { saved, error ->
-                roomReplySending = false
-                if (saved != null) {
-                    if (activeSpace?.uid == pending.roomUid) messages = mergeMessage(messages, saved)
-                    if (roomPending?.frontId == pending.frontId) {
-                        if (draft == pending.text) draft = ""
-                        if (roomReply?.uid == pending.replyUid) roomReply = null
-                        roomPending = null
-                    }
-                    chatError = null
+                if (saved != null && saved.frontId == pending.frontId && saved.senderUid == state.accountUid) {
+                    if (shellAlive.get() && activeSpace?.uid == pending.roomUid) messages = mergeMessage(messages, saved)
+                    confirmRoom(pending)
                 } else markUncertain(error)
             }
         } else if (!controller.sendSpaceMessage(
@@ -902,31 +952,40 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 if (decoded.isNotEmpty()) {
                     e2eeDecrypted = e2eeDecrypted + (cacheKey to
                         (e2eeDecrypted[cacheKey].orEmpty() + decoded))
-                    if (activeDialog?.partnerUid == peerUid) decoded.keys.forEach { uid ->
+                    if (isActiveDialog(peerUid)) decoded.keys.forEach { uid ->
                         controller.markPrivateRead(uid)
                     }
                 }
-                if (activeDialog?.partnerUid == peerUid) e2eeReceiveError = failure
+                if (isActiveDialog(peerUid)) e2eeReceiveError = failure
             }
         }
     }
 
     fun connectMessenger(peerUid: String? = activeDialog?.partnerUid) {
+        memory.dmSends.disconnectPlain()
         controller.connectMessenger(
             activePeerUid = peerUid,
             dialogUids = dialogs.map { it.partnerUid },
             currentAccountUid = state.accountUid,
             onConversation = { uid, incoming ->
                 conversations = conversations + (uid to incoming)
+                val pending = memory.dmSends.get(uid)
+                if (pending != null && incoming.any { it.senderUid == state.accountUid && it.frontId == pending.frontId }) {
+                    if (memory.dmSends.confirm(pending.frontId, uid, messengerDrafts) && isActiveDialog(uid)) messengerError = null
+                }
                 decryptDialogMessages(uid, incoming)
-                incoming.filter { it.contentType != "e2ee" && it.senderUid != state.accountUid && !it.isRead }.forEach { controller.markPrivateRead(it.uid) }
+                if (isActiveDialog(uid)) incoming.filter { it.contentType != "e2ee" && it.senderUid != state.accountUid && !it.isRead }.forEach { controller.markPrivateRead(it.uid) }
             },
             onMessage = { uid, incoming ->
-                conversations = conversations + (uid to mergeMessage(conversations[uid].orEmpty(), incoming))
+                val previous = conversations[uid].orEmpty()
+                val duplicate = previous.any { isSameMessage(it, incoming) }
+                conversations = conversations + (uid to mergeMessage(previous, incoming))
                 if (incoming.contentType == "e2ee") decryptDialogMessages(uid, listOf(incoming))
-                if (incoming.contentType != "e2ee" && activeDialog?.partnerUid == uid && incoming.senderUid != state.accountUid) controller.markPrivateRead(incoming.uid)
+                val own = incoming.senderUid == state.accountUid
+                if (incoming.contentType != "e2ee" && isActiveDialog(uid) && !own) controller.markPrivateRead(incoming.uid)
                 dialogs = dialogs.map { dialog ->
-                    if (dialog.partnerUid == uid) dialog.copy(lastMessage = incoming.content, unreadCount = if (activeDialog?.partnerUid == uid) 0 else dialog.unreadCount + 1) else dialog
+                    if (dialog.partnerUid == uid) dialog.copy(lastMessage = incoming.content,
+                        unreadCount = unreadAfterMessage(dialog.unreadCount, own, isActiveDialog(uid), duplicate)) else dialog
                 }
             },
             onRead = { messageUid ->
@@ -938,24 +997,21 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 // Preserve the same frontId for plaintext retries after an
                 // ambiguous disconnect; never silently send a fresh UUID.
                 if (it == "disconnected" || it == "restricted" || it == "reconnecting") {
-                    dmSending = false
+                    memory.dmSends.disconnectPlain()
                 }
             },
             onError = { messengerError = it },
             onSendConfirmed = { frontId, peerUid ->
-                val pending = dmPending
-                if (pending != null && pending.matchesEcho(frontId, peerUid)) {
-                    if (activeDialog?.partnerUid == peerUid && pending.shouldClearDraft(dmDraft)) dmDraft = ""
-                    dmPending = null
-                    dmSending = false
-                    messengerError = null
-                }
+                if (memory.dmSends.confirm(frontId, peerUid, messengerDrafts) && isActiveDialog(peerUid)) messengerError = null
             },
             onSendFailed = { frontId, reason ->
-                if (dmPending?.frontId == frontId) {
-                    dmPending = null
-                    dmSending = false
-                    messengerError = reason
+                val pending = memory.dmSends.find(frontId)
+                if (pending != null) {
+                    memory.dmSends.uncertain(frontId)
+                    if (isActiveDialog(pending.peerUid)) {
+                        messengerError = reason
+                        if (reason.startsWith("Повтор обнаружен сервером")) controller.requestConversation(pending.peerUid)
+                    }
                 }
             },
         )
@@ -1000,9 +1056,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         dialogs = dialogs.map { if (it.partnerUid == dialog.partnerUid) it.copy(unreadCount = 0) else it }
         selectedMessageUid = null
         actionMode = null
-        // Draft text is scoped to this peer; do not discard it when reopening.
-        dmPending = null
-        dmSending = false
+        // Draft and pending frontId are scoped to this peer; do not reset on reopen.
         durableE2eePending = emptyList()
         durableE2eeLoading = true
         controller.recoverEncryptedPendingIds(state.accountUid, dialog.partnerUid) { ids, failure ->
@@ -1064,6 +1118,42 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 dmEncryptionLoading = false
             }
         }
+    }
+
+    fun sendPendingMessenger(pending: PendingMessengerSend) {
+        val peer = pending.peerUid
+        if (!isActiveDialog(peer) || dmOtherBusy[peer] == true ||
+            messengerConnection != "connected" || dmEncryptionLoading || dmEncryptionError != null) return
+        val currentMode = dmEncryption?.effectiveMode == ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE
+        val ready = if (currentMode) dmEncryption?.cryptoReady == true else dmEncryption?.canUseLegacyTransport == true
+        if (!ready || currentMode != pending.encrypted || durableE2eeLoading || durableE2eePending.isNotEmpty()) {
+            messengerError = "Сначала подтвердите текущую политику и незавершённые защищённые отправки."
+            return
+        }
+        if (memory.dmSends.get(peer)?.sending == true || !memory.dmSends.begin(pending)) return
+        val attempt = requireNotNull(memory.dmSends.get(peer)).attempt
+        messengerError = null
+        if (!pending.encrypted) sendScope.launch {
+            delay(25_000)
+            if (memory.dmSends.get(peer)?.sending == true &&
+                memory.dmSends.uncertain(pending.frontId, attempt) && isActiveDialog(peer)) {
+                messengerError = "Нет подтверждения сервера. Можно повторить с тем же ID."
+            }
+        }
+        val completed: (Boolean, String?) -> Unit = { accepted, failure ->
+            if (accepted && pending.encrypted) {
+                if (memory.dmSends.confirm(pending.frontId, peer, messengerDrafts) && isActiveDialog(peer)) messengerError = null
+            } else if (!accepted) {
+                if (memory.dmSends.uncertain(pending.frontId, attempt) && isActiveDialog(peer)) {
+                    messengerError = failure ?: "Сообщение не отправлено"
+                    checkMessengerEncryption(peer)
+                }
+            }
+            // Plaintext is confirmed solely by the matching server echo/history.
+        }
+        if (pending.encrypted) controller.sendEncryptedPrivateMessage(
+            state.accountUid, peer, pending.text, pending.frontId, completed)
+        else controller.sendPrivateMessage(peer, pending.text, pending.frontId, completed)
     }
 
     LaunchedEffect(activeDialog?.partnerUid) {
@@ -1237,7 +1327,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
             return
         }
         when (section) {
-            AppSection.SPACE -> controller.closeSpace()
+            AppSection.SPACE -> { closeSpaceForNavigation(); activeSpace = null }
             AppSection.PERSON -> if (destination == AppSection.FRIENDSHIPS) loadFriendships()
             AppSection.MESSENGER_CHAT -> activeDialog = null
             else -> Unit
@@ -1251,7 +1341,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         RoomControlPanel(space, state.accountUid, controller,
             onClose = { showRoomPanel = false },
             onChanged = { activeSpace = it },
-            onLeft = { showRoomPanel = false; controller.closeSpace(); activeSpace = null; section = AppSection.SPACES; controller.reload(state, onState) })
+            onLeft = { showRoomPanel = false; closeSpaceForNavigation(); activeSpace = null; section = AppSection.SPACES; controller.reload(state, onState) })
     }
 
     Scaffold(
@@ -1286,11 +1376,11 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
             if (section !in listOf(AppSection.SPACE, AppSection.PERSON, AppSection.MESSENGER_CHAT)) {
                 RootChatNavigation(section, notices.count { !it.read }) { destination ->
                     when (destination) {
-                        AppSection.SPACES -> { controller.closeMessenger(); section = AppSection.SPACES }
-                        AppSection.PEOPLE -> { controller.closeMessenger(); section = AppSection.PEOPLE; loadPeople(); loadAvailability() }
+                        AppSection.SPACES -> { closeMessengerForNavigation(); section = AppSection.SPACES }
+                        AppSection.PEOPLE -> { closeMessengerForNavigation(); section = AppSection.PEOPLE; loadPeople(); loadAvailability() }
                         AppSection.MESSENGER -> { section = AppSection.MESSENGER; loadDialogsAndConnect() }
-                        AppSection.NOTIFICATIONS -> { controller.closeMessenger(); section = AppSection.NOTIFICATIONS; loadNotices() }
-                        AppSection.PROFILE -> { controller.closeMessenger(); section = AppSection.PROFILE }
+                        AppSection.NOTIFICATIONS -> { closeMessengerForNavigation(); section = AppSection.NOTIFICATIONS; loadNotices() }
+                        AppSection.PROFILE -> { closeMessengerForNavigation(); section = AppSection.PROFILE }
                         else -> Unit
                     }
                 }
@@ -1402,7 +1492,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     },
                 )
                 AppSection.SPACE -> SpaceChatContent(activeSpace, messages, state.accountUid, connection, chatError, draft, { draft = it },
-                    reply = roomReply, sending = roomPending?.status == "sending" || roomReplySending,
+                    reply = roomReply, sending = roomPending?.status == "sending",
                     onReply = { roomReply = it }, onCancelReply = { roomReply = null },
                     onAttach = { uri -> controller.sendSpaceAttachment(uri, state.accountUid, state.displayName) { error -> chatError = error } },
                     onVoiceNote = { file -> controller.sendSpaceVoiceNote(file, state.accountUid, state.displayName) { error -> chatError = error } },
@@ -1413,24 +1503,20 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     onPreviewAttachment = { attachment, done ->
                         controller.previewAttachment(attachment, done)
                     },
-                    onRetryPending = { roomPending?.takeIf { it.status == "uncertain" }?.let(::sendPendingRoom) },
+                    onRetryPending = { activeSpace?.uid?.let { memory.roomSends[it] }?.takeIf { it.status == "uncertain" }?.let(::sendPendingRoom) },
                     onSend = send@{
-                        if (draft.isBlank() || roomPending != null) return@send
                         val spaceUid = activeSpace?.uid ?: return@send
+                        val sentDraft = roomDrafts.snapshot(spaceUid)
+                        if (sentDraft.text.isBlank() || memory.roomSends[spaceUid] != null) return@send
                         val frontId = java.util.UUID.randomUUID().toString()
                         val pending = RoomPendingSend(
                             frontId = frontId, roomUid = spaceUid,
-                            text = draft.trim(), replyUid = roomReply?.uid,
-                        )
-                        roomPending = pending
-                        messages = mergeMessage(messages, PubChatApi.ChatMessage(
-                            uid = "local:$frontId", frontId = frontId, content = pending.text,
-                            senderUid = state.accountUid, senderName = state.displayName,
-                            createdAt = java.time.Instant.now().toString(), contentType = "text",
-                            replyToUid = pending.replyUid, replyContent = roomReply?.content,
+                            text = sentDraft.text.trim(), replyUid = roomReply?.uid,
+                            draftSnapshot = sentDraft, replyContent = roomReply?.content,
                             replySenderName = roomReply?.senderName,
-                            deliveryState = "sending",
-                        ))
+                        )
+                        memory.roomSends[spaceUid] = pending
+                        messages = mergeMessage(messages, roomLocalMessage(pending))
                         sendPendingRoom(pending)
                     }
                 )
@@ -1454,14 +1540,15 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     onRetryPendingEncrypted = { frontId ->
                         val peerUid = activeDialog?.partnerUid
                         if (peerUid != null && !dmSending) {
-                            dmSending = true
+                            dmOtherBusy[peerUid] = true
                             controller.sendEncryptedPrivateMessage(state.accountUid, peerUid, "", frontId) { accepted, failure ->
-                                dmSending = false
-                                if (accepted) {
-                                    durableE2eePending = durableE2eePending - frontId
-                                    messengerError = null
-                                } else {
-                                    messengerError = failure ?: "Подтверждение E2EE пока не получено"
+                                dmOtherBusy.remove(peerUid)
+                                if (accepted) memory.dmSends.confirm(frontId, peerUid, messengerDrafts)
+                                if (isActiveDialog(peerUid)) {
+                                    if (accepted) {
+                                        durableE2eePending = durableE2eePending - frontId
+                                        messengerError = null
+                                    } else messengerError = failure ?: "Подтверждение E2EE пока не получено"
                                 }
                             }
                         }
@@ -1489,27 +1576,29 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                         val peer = activeDialog?.partnerUid
                         if (peer != null && !dmSending) {
                             if (durableE2eeLoading || durableE2eePending.isNotEmpty() ||
-                                dmPending?.encrypted == true) {
+                                dmPending != null) {
                                 messengerError = "Сначала завершите сохранённые E2EE-отправки."
                             } else if (dmEncryption?.effectiveMode !=
                                 ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE ||
                                 dmEncryption?.cryptoReady != true) {
                                 messengerError = "Шифрование ещё не подтверждено. Файл не отправлен."
                             } else {
-                                dmSending = true
+                                dmOtherBusy[peer] = true
                                 messengerError = null
                                 val front = java.util.UUID.randomUUID().toString()
                                 controller.sendEncryptedPrivateAttachment(
                                     state.accountUid, peer, uri, front) { accepted, reason ->
-                                    dmSending = false
-                                    if (activeDialog?.partnerUid == peer) {
+                                    dmOtherBusy.remove(peer)
+                                    if (isActiveDialog(peer)) {
                                         messengerError = if (accepted) null else reason
                                         if (!accepted) {
                                             // Retry uses the immutable durable batch, not the file picker.
                                             controller.recoverEncryptedPendingIds(
                                                 state.accountUid, peer) { ids, error ->
-                                                durableE2eePending = ids
-                                                if (error != null) messengerError = error
+                                                if (isActiveDialog(peer)) {
+                                                    durableE2eePending = ids
+                                                    if (error != null) messengerError = error
+                                                }
                                             }
                                         }
                                     }
@@ -1526,52 +1615,21 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     onActionMode = { actionMode = it; actionDraft = conversations[activeDialog?.partnerUid].orEmpty().find { msg -> msg.uid == selectedMessageUid }?.content.orEmpty() },
                     onActionDraft = { actionDraft = it },
                     onSend = {
-                        val peer = activeDialog?.partnerUid
-                        val sentText = dmDraft
-                        if (peer != null && sentText.isNotBlank() && !dmSending) {
-                            if (durableE2eeLoading || durableE2eePending.isNotEmpty()) {
-                                messengerError = "Сначала проверьте незавершённые защищённые отправки."
-                                return@MessengerChatContent
-                            }
-                            val encrypted = dmEncryption?.effectiveMode ==
-                                ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE
-                            val previous = dmPending
-                            if (previous != null && (previous.encrypted != encrypted || previous.peerUid != peer ||
-                                    previous.text != sentText.trim())) {
-                                messengerError = "Есть неподтверждённая отправка. Повторите тот же текст в том же диалоге, чтобы избежать дублей."
-                                return@MessengerChatContent
-                            }
-                            val pending = previous ?: PendingMessengerSend(
-                                java.util.UUID.randomUUID().toString(), peer, sentText.trim(), encrypted)
-                            dmPending = pending
-                            dmSending = true
-                            messengerError = null
-                            val completed: (Boolean, String?) -> Unit = { accepted, failure ->
-                                if (dmPending?.frontId == pending.frontId) {
-                                    if (accepted && encrypted) {
-                                        // HTTP crypto endpoint returned a verified server ACK.
-                                        if (activeDialog?.partnerUid == peer && pending.shouldClearDraft(dmDraft)) dmDraft = ""
-                                        dmPending = null
-                                        dmSending = false
-                                        messengerError = null
-                                    } else if (!accepted) {
-                                        // Keep the frontId for E2EE and plaintext retries.
-                                        dmSending = false
-                                        if (activeDialog?.partnerUid == peer) {
-                                            messengerError = failure ?: "Сообщение не отправлено"
-                                            checkMessengerEncryption(peer)
-                                        }
-                                    }
-                                }
-                            }
-                            if (encrypted) {
-                                controller.sendEncryptedPrivateMessage(
-                                    state.accountUid, peer, sentText, pending.frontId, completed)
-                            } else {
-                                // The server rechecks policy before every plaintext send.
-                                controller.sendPrivateMessage(peer, sentText, pending.frontId, completed)
-                            }
+                        val peer = activeDialog?.partnerUid ?: return@MessengerChatContent
+                        val sentDraft = messengerDrafts.snapshot(peer)
+                        if (sentDraft.text.isBlank() || dmSending) return@MessengerChatContent
+                        val old = memory.dmSends.get(peer)
+                        if (old != null && old.text != sentDraft.text.trim()) {
+                            messengerError = "Сначала подтвердите предыдущую отправку; новый черновик сохранён."
+                            return@MessengerChatContent
                         }
+                        val encrypted = dmEncryption?.effectiveMode == ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE
+                        sendPendingMessenger(old ?: PendingMessengerSend(
+                            java.util.UUID.randomUUID().toString(), peer, sentDraft.text.trim(),
+                            encrypted, sentDraft, sending = false))
+                    },
+                    onRetryPendingSend = dmPending?.takeIf { !it.sending && durableE2eePending.isEmpty() }?.let { pending ->
+                        { sendPendingMessenger(pending) }
                     },
                     onAction = { action ->
                         val uid = selectedMessageUid ?: return@MessengerChatContent
@@ -2652,6 +2710,7 @@ internal fun MessengerChatContent(
     onActionDraft: (String) -> Unit,
     onSend: () -> Unit,
     onAction: (String) -> Unit,
+    onRetryPendingSend: (() -> Unit)? = null,
 ) {
     val listState = rememberChatTimelineState(dialog?.partnerUid, messages.lastOrNull()?.let(::messageRowKey))
     val context = LocalContext.current
@@ -2777,8 +2836,10 @@ internal fun MessengerChatContent(
             }
         }
     }
+    var privacyExpanded by remember(dialog?.partnerUid) { mutableStateOf(false) }
+    NestedBackHandler(enabled = privacyExpanded) { privacyExpanded = false }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-      val privacyHeight = (maxHeight * .35f).coerceIn(44.dp, 190.dp)
+      val privacyHeight = (maxHeight * .35f).coerceIn(48.dp, 190.dp)
       Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(dialog?.handle?.let { "@$it" } ?: dialog?.displayName.orEmpty(), Modifier.weight(1f),
@@ -2800,54 +2861,80 @@ internal fun MessengerChatContent(
         val sendEnabled = connection == "connected" && transportReady &&
             !encryptionLoading && !sending && encryptionError == null
         Column(Modifier.fillMaxWidth().heightIn(max = privacyHeight).verticalScroll(rememberScrollState()).background(MaterialTheme.colorScheme.surface).testTag("dm-privacy-panel")) {
-        Text(
-            if (encryptionLoading) "Проверяем политику шифрования. Отправка приостановлена."
-            else encryptionError ?: encryption?.explanation
-                ?: "Серверная политика неизвестна: отправка заблокирована.",
-            Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = if (sendEnabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
-        )
-        if (encryptionError != null || (encryption == null && !encryptionLoading)) {
-            TextButton(onClick = onEncryptionRetry, modifier = Modifier.padding(horizontal = 12.dp)) {
-                Text("Повторить проверку шифрования")
+            val shortStatus = when {
+                encryptionLoading -> "Проверяем шифрование"
+                encryptionError != null || encryption == null -> "Режим неизвестен · отправка заблокирована"
+                encryption.canUseLegacyTransport -> "Обычный чат · без E2EE"
+                encryption.cryptoReady -> "E2EE · защищённый режим"
+                else -> "E2EE не готово · отправка заблокирована"
             }
-        }
-        androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(onClick = onCheckDirectory, enabled = dialog != null && !directoryBusy,
-                modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
-                Text(if (directoryBusy) "Проверяем каталог…" else "Проверить ключи устройств")
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(shortStatus, Modifier.weight(1f).testTag("dm-privacy-status"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (transportReady && !encryptionLoading && encryptionError == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
+                TextButton(onClick = { privacyExpanded = !privacyExpanded },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("dm-privacy-toggle")) {
+                    Text(if (privacyExpanded) "Свернуть" else "Подробнее")
+                }
             }
-            if (directoryChanged) TextButton(onClick = onAcknowledgeDirectory, enabled = !directoryBusy,
-                modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
-                Text("Я заметил изменение")
+            val blocking = encryptionLoading || encryptionError != null || !transportReady
+            if (privacyExpanded || blocking) Text(
+                if (encryptionLoading) "Проверяем политику шифрования. Отправка приостановлена."
+                else encryptionError ?: encryption?.explanation
+                    ?: "Серверная политика неизвестна: отправка заблокирована.",
+                Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (blocking) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (encryptionError != null || (encryption == null && !encryptionLoading)) {
+                TextButton(onClick = onEncryptionRetry, modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp)) {
+                    Text("Повторить проверку шифрования")
+                }
             }
-        }
-        directoryStatus?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = if (directoryChanged) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant) }
-        if (pendingEncryptedLoading) {
-            Text("Проверяем незавершённые E2EE-отправки…", Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
-        }
-        pendingEncryptedIds.forEach { frontId ->
-            TextButton(
-                onClick = { onRetryPendingEncrypted(frontId) },
-                enabled = !sending && encryption?.effectiveMode ==
-                    ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE &&
-                    encryption?.cryptoReady == true,
-                modifier = Modifier.padding(horizontal = 12.dp)
-            ) { Text("Повторить сохранённую E2EE-отправку · " + frontId.take(8)) }
-        }
-        error?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error) }
-        e2eeReceiveError?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error) }
-        if (messages.any { it.contentType == "e2ee" &&
-            it.senderUid == dialog?.partnerUid && !decryptedE2ee.containsKey(it.uid) }) {
-            TextButton(onClick = onRetryE2ee, modifier = Modifier.padding(horizontal = 10.dp)) { Text("Повторить расшифровку E2EE") }
-        }
-        Text("E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
-            Modifier.padding(horizontal = 14.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (privacyExpanded || directoryChanged || directoryBusy) {
+                androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onCheckDirectory, enabled = dialog != null && !directoryBusy,
+                        modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(if (directoryBusy) "Проверяем каталог…" else "Проверить ключи устройств")
+                    }
+                    if (directoryChanged) TextButton(onClick = onAcknowledgeDirectory, enabled = !directoryBusy,
+                        modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text("Я заметил изменение")
+                    }
+                }
+            }
+            if (privacyExpanded || directoryChanged) directoryStatus?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (directoryChanged) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant) }
+            if (pendingEncryptedLoading) {
+                Text("Проверяем незавершённые E2EE-отправки…", Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+            }
+            pendingEncryptedIds.forEach { frontId ->
+                TextButton(
+                    onClick = { onRetryPendingEncrypted(frontId) },
+                    enabled = !sending && encryption?.effectiveMode ==
+                        ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE &&
+                        encryption?.cryptoReady == true,
+                    modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp)
+                ) { Text("Повторить сохранённую E2EE-отправку · " + frontId.take(8)) }
+            }
+            onRetryPendingSend?.let { retry ->
+                TextButton(onClick = retry, enabled = sendEnabled && !pendingEncryptedLoading,
+                    modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp)) {
+                    Text("Повторить неподтверждённую отправку")
+                }
+            }
+            error?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error) }
+            e2eeReceiveError?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error) }
+            if (messages.any { it.contentType == "e2ee" &&
+                it.senderUid == dialog?.partnerUid && !decryptedE2ee.containsKey(it.uid) }) {
+                TextButton(onClick = onRetryE2ee, modifier = Modifier.padding(horizontal = 10.dp).heightIn(min = 48.dp)) { Text("Повторить расшифровку E2EE") }
+            }
+            if (privacyExpanded) Text("E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
+                Modifier.padding(horizontal = 14.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat-history"), state = listState,
             reverseLayout = messages.isNotEmpty(), contentPadding = PaddingValues(8.dp),
@@ -3103,6 +3190,11 @@ private data class RoomPendingSend(
     val text: String,
     val replyUid: String?,
     val status: String = "sending",
+    val draftSnapshot: DraftSnapshot? = null,
+    val replyContent: String? = null,
+    val replySenderName: String? = null,
+    val createdAt: String = java.time.Instant.now().toString(),
+    val attempt: Int = 0,
 )
 
 private fun mergeMessage(messages: List<PubChatApi.ChatMessage>, incoming: PubChatApi.ChatMessage): List<PubChatApi.ChatMessage> =
