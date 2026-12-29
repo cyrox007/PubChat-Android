@@ -1,6 +1,9 @@
 package ru.pubchat.app
 
 import ru.pubchat.app.core.calls.shouldShowCallDialog
+import ru.pubchat.app.core.calls.IncomingCallPermissionRequest
+import ru.pubchat.app.core.calls.IncomingPermissionDecision
+import ru.pubchat.app.core.calls.incomingPermissionDecision
 import ru.pubchat.app.core.media.SpaceVoiceRecorder
 import ru.pubchat.app.core.auth.AuthFormRules
 import androidx.compose.foundation.layout.imePadding
@@ -517,6 +520,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var section by remember { mutableStateOf(firstSection) }
     val shellAlive = remember { AtomicBoolean(true) }
     val sendScope = rememberCoroutineScope()
+    var reportTarget by remember(state.accountUid) { mutableStateOf<ru.pubchat.app.core.network.MessageReportTarget?>(null) }
     var people by remember { mutableStateOf<List<PubChatApi.PersonSummary>>(emptyList()) }
     var peopleLoading by remember { mutableStateOf(false) }
     var peopleError by remember { mutableStateOf<String?>(null) }
@@ -576,6 +580,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var dmDirectoryInspection by remember { mutableStateOf<PeerDirectoryInspection?>(null) }
     var dmDirectoryMessage by remember { mutableStateOf<String?>(null) }
     var dmDirectoryBusy by remember { mutableStateOf(false) }
+    var safetyDialogPeer by remember(state.accountUid) { mutableStateOf<String?>(null) }
     var dmEncryptionGeneration by remember { mutableStateOf(0) }
     var selectedMessageUid by remember { mutableStateOf<String?>(null) }
     var actionMode by remember { mutableStateOf<String?>(null) }
@@ -1240,39 +1245,57 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         }
     }
 
-    fun hasCallPermissions(video: Boolean): Boolean {
-        val activity = callActivity ?: return false
-        val permissions = if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
-            else arrayOf(Manifest.permission.RECORD_AUDIO)
-        val missing = permissions.filter { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isNotEmpty()) {
-            activity.requestPermissions(missing.toTypedArray(), 4021)
-            return false
+    var pendingIncomingPermission by remember(state.accountUid) { mutableStateOf<IncomingCallPermissionRequest?>(null) }
+    var incomingPermissionError by remember(state.accountUid, controller.pendingCallUid(), callPeer, callMode) { mutableStateOf<String?>(null) }
+    val incomingPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { granted ->
+        val pending = pendingIncomingPermission
+        pendingIncomingPermission = null
+        if (pending != null) {
+            fun grantedPermission(permission: String) = granted[permission] == true ||
+                callActivity?.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+            when (incomingPermissionDecision(pending, state.accountUid, controller.pendingCallUid(),
+                callMode == "video", foreground && callPhase == "incoming",
+                grantedPermission(Manifest.permission.RECORD_AUDIO), grantedPermission(Manifest.permission.CAMERA))) {
+                IncomingPermissionDecision.ACCEPT -> controller.acceptCall(pending.callUid)
+                IncomingPermissionDecision.DENIED -> incomingPermissionError =
+                    "Для ответа необходим доступ к микрофону" + if (pending.video) " и камере." else "."
+                IncomingPermissionDecision.STALE -> Unit // Never answer a replacement or ended call.
+            }
         }
-        return true
     }
 
-    LaunchedEffect(incomingAction, callPhase, callPeer) {
+    fun answerIncoming(expectedUid: String?) {
+        val activity = callActivity ?: run { incomingPermissionError = "Не удалось запросить разрешения на звонок"; return }
+        if (!foreground || callPhase != "incoming" || expectedUid == null || !controller.isPendingCall(expectedUid) ||
+            pendingIncomingPermission != null || pendingOutgoingCall != null) return
+        val video = callMode == "video"
+        incomingPermissionError = null
+        val needed = if (video) listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+            else listOf(Manifest.permission.RECORD_AUDIO)
+        val missing = needed.filter { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) controller.acceptCall(expectedUid)
+        else {
+            pendingIncomingPermission = IncomingCallPermissionRequest(state.accountUid, expectedUid, video)
+            runCatching { incomingPermissionLauncher.launch(missing.toTypedArray()) }.onFailure {
+                pendingIncomingPermission = null
+                incomingPermissionError = "Не удалось запросить разрешения на звонок"
+            }
+        }
+    }
+
+    LaunchedEffect(incomingAction, callPhase, callPeer, foreground) {
         val pending = incomingAction ?: return@LaunchedEffect
-        if (callPhase != "incoming") return@LaunchedEffect
-        // The app has fetched a fresh, authenticated offer via its calls API.
-        // A stale notification for another call is never acted on.
+        if (callPhase != "incoming" || !foreground) return@LaunchedEffect
+        // The notification must still correspond to the fresh authenticated offer.
         if (!controller.isPendingCall(pending.callUid)) {
             onCallActionConsumed()
             return@LaunchedEffect
         }
         when (pending.kind) {
             "decline" -> { controller.endCall(decline = true); onCallActionConsumed() }
-            "answer" -> {
-                if (hasCallPermissions(callMode == "video")) {
-                    controller.acceptCall()
-                    onCallActionConsumed()
-                } else {
-                    // No microphone/camera activation from background.
-                    // Leave UI visible for the user to approve permissions.
-                    onCallActionConsumed()
-                }
-            }
+            "answer" -> { answerIncoming(pending.callUid); onCallActionConsumed() }
         }
     }
 
@@ -1292,6 +1315,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                         "error", "disconnected" -> "Не удалось установить соединение"
                         else -> "Подключение…"
                     })
+                    if (callPhase == "incoming") incomingPermissionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     Text("Медиа шифруется транспортом WebRTC. Проверенного E2EE звонка пока нет.",
                         style = MaterialTheme.typography.bodySmall)
                     if (callMode == "video" && callPhase in listOf("connecting", "video_track", "active")) {
@@ -1331,8 +1355,9 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
             },
             confirmButton = {
                 if (callPhase == "incoming") {
-                    TextButton(onClick = { if (hasCallPermissions(callMode == "video")) controller.acceptCall() }) {
-                        Text("Ответить")
+                    TextButton(onClick = { answerIncoming(controller.pendingCallUid()) },
+                        enabled = pendingIncomingPermission == null && pendingOutgoingCall == null) {
+                        Text(if (pendingIncomingPermission != null) "Проверяем разрешения…" else "Ответить")
                     }
                 }
             },
@@ -1362,6 +1387,20 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     }
     NestedBackHandler(enabled = appBackDestination(section, personReturnSection) != null && !showRoomPanel) {
         navigateBack()
+    }
+    reportTarget?.let { target ->
+        ru.pubchat.app.ui.components.MessageReportDialog(state.accountUid, target, controller) { reportTarget = null }
+    }
+    val canCompareSafety = section == AppSection.MESSENGER_CHAT &&
+        ru.pubchat.app.ui.components.safetyNumberUiAvailable(dmEncryption, dmEncryptionLoading, dmEncryptionError,
+            dmDirectoryInspection?.requiresAcknowledgement == true) && !dmDirectoryBusy
+    LaunchedEffect(canCompareSafety, activeDialog?.partnerUid) {
+        if (!canCompareSafety || safetyDialogPeer != activeDialog?.partnerUid) safetyDialogPeer = null
+    }
+    safetyDialogPeer?.takeIf { canCompareSafety && it == activeDialog?.partnerUid }?.let { peer ->
+        ru.pubchat.app.ui.components.SafetyNumberDialog(state.accountUid, peer,
+            load = { done -> controller.loadPeerSafetyNumbers(state.accountUid, peer, done) },
+            onDismiss = { safetyDialogPeer = null })
     }
     if (showRoomPanel) activeSpace?.let { space ->
         RoomControlPanel(space, state.accountUid, controller,
@@ -1534,6 +1573,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     onAttach = { uri -> controller.sendSpaceAttachment(uri, state.accountUid, state.displayName) { error -> chatError = error } },
                     onVoiceNote = { file -> controller.sendSpaceVoiceNote(file, state.accountUid, state.displayName) { error -> chatError = error } },
                     onVoiceError = { error -> chatError = error },
+                    onReport = { target -> reportTarget = target },
                     onSaveAttachment = { attachment, destination, done ->
                         controller.saveAttachment(attachment, destination, done)
                     },
@@ -1577,6 +1617,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 )
                 AppSection.MESSENGER_CHAT -> MessengerChatContent(
                     dialog = activeDialog,
+                    onReport = { target -> reportTarget = target },
                     messages = conversations[activeDialog?.partnerUid].orEmpty(),
                     decryptedE2ee = e2eeDecrypted[state.accountUid + ":" + activeDialog?.partnerUid].orEmpty(),
                     onEncryptedPreview = { attachment, done ->
@@ -1619,6 +1660,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     directoryChanged = dmDirectoryInspection?.requiresAcknowledgement == true,
                     onCheckDirectory = ::inspectDirectory,
                     onAcknowledgeDirectory = ::acknowledgeDirectory,
+                    onCompareSafetyNumbers = { if (canCompareSafety) safetyDialogPeer = activeDialog?.partnerUid },
                     onSaveAttachment = { attachment, destination, done ->
                         controller.saveAttachment(attachment, destination, done)
                     },
@@ -1659,6 +1701,66 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                             }
                         }
                     },
+                    plainPending = dmPending?.takeIf { it.plainAttachment != null },
+                    canSelectPlainAttachment = dmPending == null && !memory.dmSends.hasPlainAttachment(),
+                    onPreparePlainAttachment = prepare@{ peer, uri ->
+                        if (!isActiveDialog(peer) || dmSending || memory.dmSends.get(peer) != null ||
+                            memory.dmSends.hasPlainAttachment() || dmEncryption?.canUseLegacyTransport != true ||
+                            dmEncryptionLoading || dmEncryptionError != null || durableE2eeLoading || durableE2eePending.isNotEmpty()) return@prepare
+                        val owner = state.accountUid
+                        val generation = dmEncryptionGeneration
+                        dmOtherBusy[peer] = true
+                        messengerError = null
+                        controller.preparePlainPrivateAttachment(owner, peer, uri) { attachment, error ->
+                            dmOtherBusy.remove(peer)
+                            if (isActiveDialog(peer)) {
+                                if (attachment != null && generation == dmEncryptionGeneration &&
+                                    dmEncryption?.canUseLegacyTransport == true && !dmEncryptionLoading && dmEncryptionError == null &&
+                                    memory.dmSends.stageAttachment(PendingMessengerSend(
+                                        java.util.UUID.randomUUID().toString(), peer, "", plainAttachment = attachment))) {
+                                    messengerError = null
+                                } else messengerError = error ?: "Диалог или режим изменился. Вложение не отправлено."
+                            }
+                        }
+                    },
+                    onSendPlainAttachment = sendFile@{
+                        val peer = activeDialog?.partnerUid ?: return@sendFile
+                        val pending = memory.dmSends.get(peer) ?: return@sendFile
+                        val attachment = pending.plainAttachment ?: return@sendFile
+                        val owner = state.accountUid
+                        if (!isActiveDialog(peer) || dmSending || !attachment.matches(owner, peer) ||
+                            dmEncryption?.canUseLegacyTransport != true || dmEncryptionLoading || dmEncryptionError != null ||
+                            durableE2eeLoading || durableE2eePending.isNotEmpty() || !memory.dmSends.begin(pending)) return@sendFile
+                        val attempt = requireNotNull(memory.dmSends.get(peer)).attempt
+                        messengerError = null
+                        val generation = dmEncryptionGeneration
+                        sendScope.launch {
+                            delay(25_000)
+                            if (memory.dmSends.get(peer)?.sending == true &&
+                                memory.dmSends.uncertain(pending.frontId, attempt) && isActiveDialog(peer))
+                                messengerError = "Подтверждение файла не получено. Проверьте историю или повторите ту же отправку."
+                        }
+                        controller.sendPlainPrivateAttachment(owner, peer, attachment, pending.frontId, stillCurrent = {
+                            isActiveDialog(peer) && memory.dmSends.get(peer)?.let {
+                                it.frontId == pending.frontId && it.attempt == attempt && it.sending
+                            } == true && generation == dmEncryptionGeneration && dmEncryption?.canUseLegacyTransport == true &&
+                                !dmEncryptionLoading && dmEncryptionError == null
+                        }) { queued, error ->
+                            if (!queued && memory.dmSends.fail(pending.frontId, SendFailure(error ?: "Файл не отправлен", true), attempt)
+                                && isActiveDialog(peer)) {
+                                messengerError = error ?: "Файл не отправлен"
+                                checkMessengerEncryption(peer)
+                            }
+                        }
+                    },
+                    onDiscardPlainAttachment = {
+                        activeDialog?.partnerUid?.let { peer ->
+                            memory.dmSends.get(peer)?.let { pending ->
+                                if (memory.dmSends.discardUnsentOrRejectedAttachment(peer, pending.frontId))
+                                    messengerError = null
+                            }
+                        }
+                    },
                     draft = dmDraft,
                     onDraft = { dmDraft = it },
                     selectedUid = selectedMessageUid,
@@ -1672,7 +1774,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                         val sentDraft = messengerDrafts.snapshot(peer)
                         if (sentDraft.text.isBlank() || dmSending) return@MessengerChatContent
                         val old = memory.dmSends.get(peer)
-                        if (old != null && old.text != sentDraft.text.trim()) {
+                        if (old != null && (old.plainAttachment != null || old.text != sentDraft.text.trim())) {
                             messengerError = "Сначала подтвердите предыдущую отправку; новый черновик сохранён."
                             return@MessengerChatContent
                         }
@@ -1681,11 +1783,11 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                             java.util.UUID.randomUUID().toString(), peer, sentDraft.text.trim(),
                             encrypted, sentDraft, sending = false))
                     },
-                    onRetryPendingSend = dmPending?.takeIf { !it.sending && durableE2eePending.isEmpty() }?.let { pending ->
+                    onRetryPendingSend = dmPending?.takeIf { it.plainAttachment == null && !it.sending && durableE2eePending.isEmpty() }?.let { pending ->
                         { sendPendingMessenger(pending) }
                     },
-                    rejectedSendReason = dmPending?.rejectionReason,
-                    onDismissRejectedSend = dmPending?.takeIf { it.rejectionReason != null && !it.sending &&
+                    rejectedSendReason = dmPending?.takeIf { it.plainAttachment == null }?.rejectionReason,
+                    onDismissRejectedSend = dmPending?.takeIf { it.plainAttachment == null && it.rejectionReason != null && !it.sending &&
                         !durableE2eeLoading && durableE2eePending.isEmpty() }?.let { captured ->
                         {
                             if (memory.dmSends.dismissRejected(captured.peerUid, captured.frontId) &&
@@ -2405,7 +2507,9 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
     onSaveAttachment: (PubChatApi.Attachment, android.net.Uri, (String?) -> Unit) -> Unit,
     onPreviewAttachment: (PubChatApi.Attachment, (java.io.File?, String?) -> Unit) -> Unit,
     onVoiceError: (String) -> Unit, onRetryPending: () -> Unit, onSend: () -> Unit,
-    rejectedSendReason: String? = null, onDismissRejectedSend: (() -> Unit)? = null) {
+    rejectedSendReason: String? = null, onDismissRejectedSend: (() -> Unit)? = null,
+
+    onReport: ((ru.pubchat.app.core.network.MessageReportTarget) -> Unit)? = null) {
     val listState = rememberChatTimelineState(space?.uid, messages.lastOrNull()?.let(::messageRowKey))
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -2482,6 +2586,8 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
                 RoomMessageCard(message, message.senderUid == currentAccountUid, source,
                     onReplyJump = source?.let { { scope.launch { listState.animateScrollToItem(messages.lastIndex - messages.indexOf(it)) }; Unit } },
                     onReply = if (message.contentType != "deleted" && !message.uid.startsWith("local:")) { { onReply(message) } } else null,
+                    onReport = ru.pubchat.app.core.network.reportTarget(ru.pubchat.app.core.network.MessageReportSource.SPACE, message, currentAccountUid)
+                        ?.let { target -> onReport?.let { action -> { action(target) } } },
                     onSaveAttachment = onSaveAttachment,
                     onPreviewAttachment = onPreviewAttachment)
             }
@@ -2838,6 +2944,13 @@ internal fun MessengerChatContent(
     onRetryPendingSend: (() -> Unit)? = null,
     rejectedSendReason: String? = null,
     onDismissRejectedSend: (() -> Unit)? = null,
+    onReport: ((ru.pubchat.app.core.network.MessageReportTarget) -> Unit)? = null,
+    plainPending: PendingMessengerSend? = null,
+    canSelectPlainAttachment: Boolean = false,
+    onPreparePlainAttachment: (String, android.net.Uri) -> Unit = { _, _ -> },
+    onSendPlainAttachment: () -> Unit = {},
+    onDiscardPlainAttachment: () -> Unit = {},
+    onCompareSafetyNumbers: (() -> Unit)? = null,
 ) {
     val listState = rememberChatTimelineState(dialog?.partnerUid, messages.lastOrNull()?.let(::messageRowKey))
     val context = LocalContext.current
@@ -3020,6 +3133,13 @@ internal fun MessengerChatContent(
             if (pendingEncryptedLoading) {
                 Text("Проверяем незавершённые E2EE-отправки…", Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
             }
+            if (privacyExpanded && onCompareSafetyNumbers != null && dialog != null &&
+                ru.pubchat.app.ui.components.safetyNumberUiAvailable(encryption, encryptionLoading, encryptionError, directoryChanged)) {
+                TextButton(onClick = onCompareSafetyNumbers, enabled = !directoryBusy,
+                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("Сравнить коды устройств")
+                }
+            }
             pendingEncryptedIds.forEach { frontId ->
                 TextButton(
                     onClick = { onRetryPendingEncrypted(frontId) },
@@ -3043,7 +3163,9 @@ internal fun MessengerChatContent(
             if (undecrypted) {
                 TextButton(onClick = onRetryE2ee, modifier = Modifier.padding(horizontal = 10.dp).heightIn(min = 48.dp)) { Text("Повторить расшифровку E2EE") }
             }
-            if (privacyExpanded) Text("E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
+            if (privacyExpanded) Text(if (encryption?.canUseLegacyTransport == true)
+                "Обычные вложения до 2 МиБ. Отправка только после подтверждения."
+                else "E2EE-файлы до 2 МиБ. Ключ остаётся только в зашифрованных сообщениях.",
                 Modifier.padding(horizontal = 14.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -3087,6 +3209,9 @@ internal fun MessengerChatContent(
                             if (message.senderUid == currentAccountUid) TextButton(onClick = { onActionMode("edit") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Изменить") }
                             if (message.senderUid == currentAccountUid) TextButton(onClick = { onAction("delete") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Удалить") }
                             TextButton(onClick = { onAction("forward") }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Переслать") }
+                            ru.pubchat.app.core.network.reportTarget(ru.pubchat.app.core.network.MessageReportSource.MESSENGER, message, currentAccountUid)?.let { target ->
+                                if (onReport != null) TextButton(onClick = { onReport(target) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Пожаловаться") }
+                            }
                         }
                         if (actionMode == "reply" || actionMode == "edit") {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -3100,23 +3225,63 @@ internal fun MessengerChatContent(
         }
         val encryptedReady = sendEnabled &&
             encryption?.effectiveMode == ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE &&
-            encryption?.cryptoReady == true && !pendingEncryptedLoading && pendingEncryptedIds.isEmpty()
+            encryption?.cryptoReady == true && !pendingEncryptedLoading && pendingEncryptedIds.isEmpty() && plainPending == null
         val encryptedPicker = rememberLauncherForActivityResult(
             ActivityResultContracts.GetContent()
         ) { uri ->
             if (uri != null) onEncryptedAttach(uri)
         }
+        val plainReady = sendEnabled && encryption?.canUseLegacyTransport == true &&
+            !pendingEncryptedLoading && pendingEncryptedIds.isEmpty()
+        var plainPickerPeer by remember(currentAccountUid, dialog?.partnerUid) { mutableStateOf<String?>(null) }
+        val plainPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            val expected = plainPickerPeer
+            plainPickerPeer = null
+            if (uri != null && expected != null && expected == dialog?.partnerUid && plainReady && canSelectPlainAttachment && plainPending == null) {
+                onPreparePlainAttachment(expected, uri)
+            }
+        }
+        plainPending?.let { pending -> pending.plainAttachment?.let { attachment ->
+            val sameDialog = attachment.matches(currentAccountUid, dialog?.partnerUid.orEmpty())
+            Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(attachment.name, style = MaterialTheme.typography.titleSmall, maxLines = 2)
+                    Text("${attachment.size} байт · обычная отправка (без E2EE); файл доступен серверу.", style = MaterialTheme.typography.bodySmall)
+                    if (!sameDialog) Text("Ожидает в исходном диалоге; здесь отправить нельзя.")
+                    else {
+                        Text("Получатель: ${dialog?.displayName.orEmpty()}", style = MaterialTheme.typography.bodySmall)
+                        if (encryption?.canUseLegacyTransport != true) Text("Режим не подтверждён как обычный. Отправка заблокирована.")
+                    }
+                    pending.rejectionReason?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (pending.attachmentAttempted && pending.rejectionReason == null) Text("Если подтверждение потеряно, проверьте историю. Повтор использует тот же идентификатор.", style = MaterialTheme.typography.bodySmall)
+                    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = onSendPlainAttachment, enabled = sameDialog && plainReady) {
+                            Text(if (sending) "Ожидаем подтверждения…" else if (pending.attachmentAttempted) "Повторить отправку" else "Отправить без E2EE")
+                        }
+                        TextButton(onClick = onDiscardPlainAttachment, enabled = !sending &&
+                            (!pending.attachmentAttempted || pending.rejectionReason != null)) {
+                            Text(if (pending.attachmentAttempted) "Снять ожидание" else "Отмена")
+                        }
+                    }
+                }
+            }
+        } }
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
             .padding(horizontal = 8.dp, vertical = 2.dp),
             verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            IconButton(
+            if (encryption?.canUseLegacyTransport == true) IconButton(
+                onClick = { plainPickerPeer = dialog?.partnerUid; if (plainPickerPeer != null) plainPicker.launch("*/*") },
+                enabled = plainReady && canSelectPlainAttachment && plainPending == null,
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Выбрать обычное вложение без E2EE" },
+            ) { Icon(painterResource(R.drawable.ic_attach_media), contentDescription = null, modifier = Modifier.size(22.dp)) }
+            else IconButton(
                 onClick = { encryptedPicker.launch("*/*") },
-                enabled = encryptedReady,
+                enabled = encryptedReady && plainPending == null,
                 modifier = Modifier.size(48.dp).semantics {
                     contentDescription = "Отправить файл со сквозным шифрованием"
                 },
             ) { Icon(painterResource(R.drawable.ic_encrypted_attachment), contentDescription = null, modifier = Modifier.size(24.dp)) }
-            Box(Modifier.weight(1f)) { Composer(draft, onDraft, sendEnabled, onSend, padded = false, disabledHint =
+            Box(Modifier.weight(1f)) { Composer(draft, onDraft, sendEnabled && plainPending == null, onSend, padded = false, disabledHint =
                 if (sending) "Отправка…" else if (connection != "connected") "Соединение…" else "Отправка недоступна") }
         }
 

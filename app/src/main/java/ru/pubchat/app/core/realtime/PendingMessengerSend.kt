@@ -16,6 +16,8 @@ internal data class PendingMessengerSend(
     val attempt: Int = 0,
     val rejectionReason: String? = null,
     val priorUncertainAttempt: Boolean = false,
+    val plainAttachment: PlainMessageAttachment? = null,
+    val attachmentAttempted: Boolean = false,
 ) {
     fun canRetryEncrypted(peerUid: String, draft: String): Boolean =
         encrypted && this.peerUid == peerUid && this.text == draft.trim()
@@ -24,7 +26,7 @@ internal data class PendingMessengerSend(
         this.frontId == frontId && this.peerUid == peerUid
 
     fun shouldClearDraft(currentDraft: String): Boolean =
-        currentDraft.trim() == text
+        plainAttachment == null && currentDraft.trim() == text
 }
 
 /** Per-peer pending sends survive leaving/reopening a conversation in the same
@@ -34,12 +36,27 @@ internal class PendingMessengerBook(
 ) {
     fun get(peer: String?): PendingMessengerSend? = peer?.let(entries::get)
     fun find(frontId: String): PendingMessengerSend? = entries.values.singleOrNull { it.frontId == frontId }
+    fun hasPlainAttachment(): Boolean = entries.values.any { it.plainAttachment != null }
+    fun stageAttachment(send: PendingMessengerSend): Boolean {
+        if (send.plainAttachment == null || entries.containsKey(send.peerUid) || hasPlainAttachment()) return false
+        if (find(send.frontId) != null) return false
+        entries[send.peerUid] = send.copy(sending = false, attempt = 0, attachmentAttempted = false)
+        return true
+    }
+    fun discardUnsentOrRejectedAttachment(peer: String, frontId: String): Boolean {
+        val pending = get(peer)?.takeIf { it.frontId == frontId && it.plainAttachment != null } ?: return false
+        if (pending.sending || pending.priorUncertainAttempt ||
+            (pending.attachmentAttempted && pending.rejectionReason == null)) return false
+        entries.remove(peer)
+        return true
+    }
     fun begin(send: PendingMessengerSend): Boolean {
         val old = entries[send.peerUid]
         if (old != null && old.frontId != send.frontId) return false
         if (entries.values.any { it.frontId == send.frontId && it.peerUid != send.peerUid }) return false
         entries[send.peerUid] = (old ?: send).copy(
             sending = true, attempt = (old?.attempt ?: 0) + 1, rejectionReason = null,
+            attachmentAttempted = (old ?: send).plainAttachment != null,
             priorUncertainAttempt = old?.priorUncertainAttempt == true ||
                 (old != null && old.attempt > 0 && old.rejectionReason == null),
         )
@@ -73,7 +90,8 @@ internal class PendingMessengerBook(
     }
     fun confirm(frontId: String, peer: String, drafts: ru.pubchat.app.core.DraftMemory): Boolean {
         val old = entries[peer]?.takeIf { it.matchesEcho(frontId, peer) } ?: return false
-        old.draftSnapshot?.let { drafts.clearIfUnchanged(peer, it) }
+        if (old.plainAttachment != null && !old.attachmentAttempted) return false
+        if (old.plainAttachment == null) old.draftSnapshot?.let { drafts.clearIfUnchanged(peer, it) }
         entries.remove(peer)
         return true
     }

@@ -8,6 +8,7 @@ import ru.pubchat.app.core.calls.CallSignaling
 import ru.pubchat.app.core.calls.NativeCallEngine
 import ru.pubchat.app.core.calls.CallAudioRouter
 import ru.pubchat.app.core.calls.CallForegroundService
+import ru.pubchat.app.core.calls.canCompleteIncomingAcceptance
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -90,6 +91,7 @@ class AppController(context: Context) {
     private var callEngine: NativeCallEngine? = null
     private val callAudio = CallAudioRouter(appContext)
     private var offerPending: JSONObject? = null
+    private var acceptingOfferUid: String? = null
     private var callGeneration = 0L
     private var callConnectionEpoch = 0L
     private var reconnectAttempts = 0
@@ -315,6 +317,30 @@ class AppController(context: Context) {
             runCatching { authenticated { api.createSpace(draft) } }
                 .onSuccess { created -> main.post { onResult(created, null) } }
                 .onFailure { error -> main.post { onResult(null, humanMessage(error)) } }
+        }
+    }
+
+    // Bind each queued report/read to the initiating Account; authenticated retries recheck it.
+    internal fun submitMessageReport(ownerUid: String, target: ru.pubchat.app.core.network.MessageReportTarget,
+        category: ru.pubchat.app.core.network.ReportCategory, description: String,
+        onResult: (ru.pubchat.app.core.network.ReportReceipt?, String?) -> Unit) {
+        executor.execute {
+            runCatching { authenticated {
+                check(api.me().accountUid == ownerUid)
+                api.reportMessage(target, category, description)
+            } }.onSuccess { result -> main.post { onResult(result, null) } }
+                .onFailure { error -> main.post { onResult(null, ru.pubchat.app.core.network.reportError(error)) } }
+        }
+    }
+
+    internal fun loadOwnReports(ownerUid: String, offset: Int,
+        onResult: (ru.pubchat.app.core.network.OwnReportPage?, String?) -> Unit) {
+        executor.execute {
+            runCatching { authenticated {
+                check(api.me().accountUid == ownerUid)
+                api.ownReports(offset)
+            } }.onSuccess { page -> main.post { onResult(page, null) } }
+                .onFailure { error -> main.post { onResult(null, ru.pubchat.app.core.network.reportError(error)) } }
         }
     }
 
@@ -833,6 +859,56 @@ class AppController(context: Context) {
         }
     }
 
+    /** Prepare local bytes only, no upload. Recipient is immutable and reviewed before send. */
+    internal fun preparePlainPrivateAttachment(ownerUid: String, peerUid: String, uri: Uri,
+        onResult: (ru.pubchat.app.core.realtime.PlainMessageAttachment?, String?) -> Unit) {
+        val currentSubscription = messengerSubscription
+        val epoch = messengerEpoch
+        executor.execute {
+            runCatching {
+                val resolver = appContext.contentResolver
+                val mime = resolver.getType(uri) ?: error("Неизвестный тип файла")
+                var name = "Вложение"
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) name = cursor.getString(0) ?: name
+                }
+                val bytes = resolver.openInputStream(uri)?.use { ru.pubchat.app.core.realtime.readBoundedPlainAttachment(it) }
+                    ?: error("Не удалось открыть вложение")
+                try { ru.pubchat.app.core.realtime.PlainMessageAttachment.prepare(ownerUid, peerUid, name, mime, bytes) }
+                finally { bytes.fill(0) }
+            }.onSuccess { attachment -> main.post {
+                if (epoch == messengerEpoch && messengerSubscription === currentSubscription &&
+                    currentSubscription?.activePeerUid == peerUid && currentSubscription?.currentAccountUid == ownerUid) onResult(attachment, null)
+                else onResult(null, "Диалог изменился. Вложение не отправлено.")
+            } }.onFailure { main.post { onResult(null, "Не удалось подготовить файл. Выберите поддерживаемый файл до 2 МиБ.") } }
+        }
+    }
+
+    /** Ordinary attachment only: fresh Account+policy check, then same context and server gate. */
+    internal fun sendPlainPrivateAttachment(ownerUid: String, peerUid: String,
+        attachment: ru.pubchat.app.core.realtime.PlainMessageAttachment, frontId: String,
+        stillCurrent: () -> Boolean, onResult: (Boolean, String?) -> Unit) {
+        if (!attachment.matches(ownerUid, peerUid) || frontId.isBlank()) {
+            onResult(false, "Диалог изменился. Вложение не отправлено."); return
+        }
+        val epoch = messengerEpoch
+        val subscription = messengerSubscription
+        val socket = messengerRealtime
+        executor.execute {
+            runCatching { checkedPlaintextMessenger(peerUid, ownerUid) }
+                .onSuccess { main.post {
+                    if (!stillCurrent() || socket == null || messengerRealtime !== socket || epoch != messengerEpoch || messengerSubscription !== subscription ||
+                        subscription?.activePeerUid != peerUid || subscription?.currentAccountUid != ownerUid || messengerStatus != "connected") {
+                        onResult(false, "Диалог изменился или соединение прервалось. Вложение не отправлено.")
+                    } else {
+                        val queued = socket.sendPlainAttachment(attachment, frontId)
+                        onResult(queued, if (queued) null else "Соединение недоступно. Повторите отправку.")
+                    }
+                } }
+                .onFailure { error -> main.post { onResult(false, messengerEncryptionError(error)) } }
+        }
+    }
+
     /** Recover only identifiers from validated, Keystore-wrapped durable E2EE state. */
     fun recoverEncryptedPendingIds(
         ownerUid: String, peerUid: String,
@@ -1152,6 +1228,34 @@ class AppController(context: Context) {
         }
     }
 
+    /** Local comparison of public identities only. Does not acknowledge, verify, register or claim a prekey. */
+    internal fun loadPeerSafetyNumbers(ownerUid: String, peerUid: String,
+        onResult: (ru.pubchat.app.core.crypto.SafetyNumberComparison?, String?) -> Unit) {
+        val epoch = messengerEpoch
+        val subscription = messengerSubscription
+        if (subscription == null || subscription.activePeerUid != peerUid || subscription.currentAccountUid != ownerUid) {
+            onResult(null, "Диалог изменился. Откройте проверку заново."); return
+        }
+        executor.execute {
+            runCatching { authenticated {
+                check(api.me().accountUid == ownerUid)
+                fun checkMode() {
+                    val policy = api.messengerEncryption(peerUid)
+                    check(policy.effectiveMode == ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE && policy.cryptoReady)
+                }
+                checkMode()
+                val result = ru.pubchat.app.core.network.E2eeTrustedDirectoryLoader(api, cryptoDeviceStore, peerDirectoryTrustStore)
+                    .loadSafetyNumbers(ownerUid, peerUid)
+                checkMode()
+                result
+            } }.onSuccess { result -> main.post {
+                if (epoch == messengerEpoch && messengerSubscription === subscription && subscription.activePeerUid == peerUid &&
+                    result.matches(ownerUid, peerUid)) onResult(result, null)
+                else onResult(null, "Диалог изменился. Откройте проверку заново.")
+            } }.onFailure { main.post { onResult(null, "Не удалось получить актуальные коды. Проверьте режим E2EE, своё устройство и изменения каталога.") } }
+        }
+    }
+
     /** Call ONLY after explicit user acknowledgement; does not mark a safety number verified. */
     internal fun acknowledgePeerDirectoryChange(
         ownerUid: String,
@@ -1245,8 +1349,11 @@ class AppController(context: Context) {
         }
     }
 
-    private fun checkedPlaintextMessenger(peerUid: String) {
-        val policy = authenticated { api.messengerEncryption(peerUid) }
+    private fun checkedPlaintextMessenger(peerUid: String, expectedOwnerUid: String? = null) {
+        val policy = authenticated {
+            if (expectedOwnerUid != null) check(api.me().accountUid == expectedOwnerUid) { "Аккаунт изменился. Вложение не отправлено." }
+            api.messengerEncryption(peerUid)
+        }
         requirePlaintextMessengerTransport(policy)
     }
 
@@ -1460,16 +1567,8 @@ class AppController(context: Context) {
                     if (cursor.moveToFirst()) name = cursor.getString(0) ?: name
                 }
                 val bytes = resolver.openInputStream(uri)?.use { stream ->
-                    val buffer = ByteArray(2 * 1024 * 1024 + 1)
-                    var used = 0
-                    while (used < buffer.size) {
-                        val count = stream.read(buffer, used, buffer.size - used)
-                        if (count < 0) break
-                        used += count
-                    }
-                    buffer.copyOf(used)
+                    ru.pubchat.app.core.realtime.readBoundedPlainAttachment(stream)
                 } ?: error("Не удалось открыть вложение")
-                require(bytes.size <= 2 * 1024 * 1024) { "Файл слишком большой (до 2 МБ)" }
                 val dataUrl = "data:$mime;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
                 check(realtime?.sendAttachment("", accountUid, displayName, name, mime, bytes.size, dataUrl) == true) {
                     "Разговор сейчас недоступен"
@@ -1564,6 +1663,7 @@ class AppController(context: Context) {
         val hadCall = callEngine?.callUid != null || offerPending != null
         ++callGeneration
         offerPending = null
+        acceptingOfferUid = null
         callEngine?.release()
         callEngine = null
         callAudio.release()
@@ -1632,6 +1732,7 @@ class AppController(context: Context) {
                     "call_decline", "call_end" -> if (uid == callEngine?.callUid || uid == offerPending?.optString("call_uid")) {
                         ++callGeneration
                         offerPending = null
+                        acceptingOfferUid = null
                         callEngine?.end(false)
                         callAudio.release()
                         CallForegroundService.stop(appContext)
@@ -1661,19 +1762,29 @@ class AppController(context: Context) {
         }
     }
 
-    fun isPendingCall(callUid: String): Boolean = offerPending?.optString("call_uid") == callUid
+    fun pendingCallUid(): String? = offerPending?.optString("call_uid")?.takeIf { it.isNotBlank() && acceptingOfferUid == null }
+    fun isPendingCall(callUid: String): Boolean = pendingCallUid() == callUid
 
-    fun acceptCall() {
+    fun acceptCall(expectedCallUid: String) {
         val frame = offerPending ?: return
-        offerPending = null
+        if (!isPendingCall(expectedCallUid)) return
+        // Retain the offer while ICE configuration is fetched: remote end/cancel must invalidate this generation.
+        acceptingOfferUid = expectedCallUid
         val generation = ++callGeneration
         val peer = frame.optString("from_uid")
         val mode = frame.optString("mode", "audio")
+        callStatusCallback?.invoke("connecting", peer, mode)
         executor.execute {
             runCatching { authenticated { api.callIceConfig() } }
                 .onSuccess { ice -> main.post {
-                    if (generation != callGeneration) return@post
+                    if (!canCompleteIncomingAcceptance(generation, callGeneration, expectedCallUid,
+                        acceptingOfferUid, offerPending?.optString("call_uid"))) return@post
+                    offerPending = null
+                    acceptingOfferUid = null
                     runCatching {
+                        check(foreground && callSocket != null) { "Вызов больше недоступен" }
+                        check(appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                            (mode != "video" || appContext.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED)) { "Нет разрешения на медиа" }
                         callAudio.start(mode == "video")
                         CallForegroundService.start(appContext, mode == "video")
                         callEngine?.begin(peer, mode == "video", ice, frame.optString("call_uid"))
@@ -1682,7 +1793,10 @@ class AppController(context: Context) {
                     }.onFailure { callEngine?.end(false); CallForegroundService.stop(appContext); callAudio.release(); callSocket?.send(peer, frame.optString("call_uid"), "call_decline", JSONObject().put("reason", "media_unavailable")); callStatusCallback?.invoke("error", peer, mode) }
                 } }
                 .onFailure { main.post {
-                    if (generation != callGeneration) return@post
+                    if (!canCompleteIncomingAcceptance(generation, callGeneration, expectedCallUid,
+                        acceptingOfferUid, offerPending?.optString("call_uid"))) return@post
+                    offerPending = null
+                    acceptingOfferUid = null
                     callSocket?.send(peer, frame.optString("call_uid"), "call_decline", JSONObject().put("reason", "media_unavailable"))
                     callStatusCallback?.invoke("error", peer, mode)
                 } }
@@ -1698,6 +1812,7 @@ class AppController(context: Context) {
                 "call_decline", JSONObject().put("reason", "declined"))
         } else callEngine?.end(!decline)
         offerPending = null
+        acceptingOfferUid = null
         callAudio.release()
         CallForegroundService.stop(appContext)
         callStatusCallback?.invoke("ended", null, "audio")
@@ -1726,6 +1841,7 @@ class AppController(context: Context) {
         callSocket = null
         callStatusCallback = null
         offerPending = null
+        acceptingOfferUid = null
     }
 
     fun closeSpace() {
