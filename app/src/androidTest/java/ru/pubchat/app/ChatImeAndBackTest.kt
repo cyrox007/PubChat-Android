@@ -56,6 +56,16 @@ class ChatImeAndBackTest {
     private fun screenshot(name: String) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
+        // Semantics can become idle before the native compositor presents the
+        // new frame. Wait for actual vsync, not a fixed sleep, before evidence.
+        compose.waitForIdle()
+        val presented = java.util.concurrent.CountDownLatch(1)
+        compose.runOnUiThread {
+            val decor = compose.activity.window.decorView
+            decor.postOnAnimation { decor.postOnAnimation { presented.countDown() } }
+        }
+        assertTrue("Screenshot frame was not presented", presented.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        instrumentation.waitForIdleSync()
         val bitmap = instrumentation.uiAutomation.takeScreenshot()
         try {
             // Public MediaStore path on the disposable emulator survives AGP
@@ -384,7 +394,8 @@ class ChatImeAndBackTest {
             kotlin.math.abs(send.bottom - input.bottom) <= 2 * px)
         if (initialSection == AppSection.MESSENGER_CHAT) {
             val privacy = compose.onNodeWithTag("dm-privacy-panel").fetchSemanticsNode().boundsInRoot
-            assertTrue("No separate call row between header and privacy", kotlin.math.abs(privacy.top - header.bottom) <= 2 * px)
+            assertTrue("No separate call row between header $header and privacy $privacy",
+                kotlin.math.abs(privacy.top - header.bottom) <= 2 * px)
             for (label in listOf("Голосовой звонок", "Видеозвонок")) {
                 val node = compose.onNodeWithContentDescription(label).assertIsDisplayed()
                 val bounds = node.fetchSemanticsNode().boundsInRoot

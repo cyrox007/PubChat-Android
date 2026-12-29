@@ -2055,8 +2055,10 @@ internal fun PubChatSectionHeader(
     onCall: ((Boolean) -> Unit)? = null, callsEnabled: Boolean = false,
 ) {
     Row(
-        Modifier.fillMaxWidth().statusBarsPadding().background(MaterialTheme.colorScheme.surface)
-            .padding(horizontal = 8.dp, vertical = 3.dp).testTag("pubchat-section-header"),
+        // The semantic/test bounds include the full chrome, not just its
+        // inner row after status and content padding.
+        Modifier.fillMaxWidth().testTag("pubchat-section-header").statusBarsPadding()
+            .background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
