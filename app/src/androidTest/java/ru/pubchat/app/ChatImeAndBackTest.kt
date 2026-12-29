@@ -95,6 +95,7 @@ class ChatImeAndBackTest {
     @Test fun messenger390RealImeAndBack() = exercise(AppSection.MESSENGER_CHAT, 390)
     @Test fun space360RealImeAndBack() = exercise(AppSection.SPACE, 360)
     @Test fun messenger412RealImeAndBack() = exercise(AppSection.MESSENGER_CHAT, 412)
+    @Test fun messenger320LargeTextRealImeAndBack() = exercise(AppSection.MESSENGER_CHAT, 320, 1.3f)
 
     @Test fun listAndNavigation360() = exerciseListAndNavigation(360, 1f)
     @Test fun listAndNavigation412LargeText() = exerciseListAndNavigation(412, 1.3f)
@@ -113,8 +114,11 @@ class ChatImeAndBackTest {
             PubChatTheme(darkTheme = false) {
                 NestedBackHandler(enabled = active != null) { active = null }
                 Scaffold(topBar = { PubChatSectionHeader(
-                    dialogs.firstOrNull { it.partnerUid == active }?.displayName ?: "Чаты", "В эфире",
-                    onBack = if (active != null) ({ active = null }) else null) }) { padding ->
+                    dialogs.firstOrNull { it.partnerUid == active }?.displayName ?: "Чаты",
+                    listOfNotNull("В эфире", dialogs.firstOrNull { it.partnerUid == active }?.handle?.let { "@$it" }).joinToString(" · "),
+                    connected = active != null,
+                    onBack = if (active != null) ({ active = null }) else null,
+                    onCall = if (active != null) ({ _ -> }) else null, callsEnabled = active != null) }) { padding ->
                     Box(Modifier.chatViewportInsets(padding).pubChatBackdrop()) {
                         val peer = active
                         if (peer == null) {
@@ -124,7 +128,7 @@ class ChatImeAndBackTest {
                         } else {
                             val pending = sends.get(peer)
                             MessengerChatContent(
-                                onCall = {}, dialog = dialogs.first { it.partnerUid == peer },
+                                dialog = dialogs.first { it.partnerUid == peer },
                                 messages = emptyList(), decryptedE2ee = emptyMap(),
                                 onEncryptedPreview = { _, done -> done(null, null) }, e2eeReceiveError = null,
                                 onRetryE2ee = {}, pendingEncryptedIds = emptyList(),
@@ -243,7 +247,7 @@ class ChatImeAndBackTest {
         compose.runOnIdle { assertEquals("fixture-b", opened) }
     }
 
-    private fun exercise(initialSection: AppSection, width: Int) {
+    private fun exercise(initialSection: AppSection, width: Int, fontScale: Float = 1f) {
         compose.activityRule.scenario.onActivity {
             it.enableEdgeToEdge()
             it.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
@@ -256,11 +260,14 @@ class ChatImeAndBackTest {
         val encryption = MessengerEncryptionStatus(ConversationSystemPolicy.OPTIONAL,
             ConversationEffectiveMode.PLAINTEXT, false)
         val destination = appBackDestination(initialSection, AppSection.PEOPLE)
-        val kind = if(initialSection == AppSection.SPACE) "space" else "dm"
+        val kind = (if(initialSection == AppSection.SPACE) "space" else "dm") + if (fontScale > 1f) "-large-text" else ""
+        var calls = emptyList<Boolean>()
         var section by mutableStateOf(initialSection)
         var actualHeader by mutableStateOf(false)
         compose.setContent {
             PubChatTheme(darkTheme = false) {
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density.density, fontScale)) {
                 var draft by remember { mutableStateOf("") }
                 var dialogVisible by remember { mutableStateOf(false) }
                 NestedBackHandler(enabled = appBackDestination(section, AppSection.PEOPLE) != null && !dialogVisible) {
@@ -277,10 +284,12 @@ class ChatImeAndBackTest {
                         topBar = {
                             if (actualHeader) PubChatSectionHeader(
                                 title = if (initialSection == AppSection.SPACE) room.name else dialog.displayName,
-                                subtitle = if (initialSection == AppSection.SPACE) "● В эфире" else "В эфире", connected = initialSection == AppSection.SPACE,
+                                subtitle = if (initialSection == AppSection.SPACE) "● В эфире" else "В эфире · @fixture", connected = true,
                                 onBack = { section = destination ?: section },
                                 showInfo = initialSection == AppSection.SPACE,
                                 onInfo = if (initialSection == AppSection.SPACE) { { dialogVisible = true } } else null,
+                                onCall = if (initialSection == AppSection.MESSENGER_CHAT) ({ video -> calls = calls + video }) else null,
+                                callsEnabled = true,
                             ) else Row(Modifier.fillMaxWidth().statusBarsPadding().height(48.dp)) {
                                 Text("Раздел: ${section.name}", Modifier.weight(1f))
                                 TextButton(onClick = { dialogVisible = true }) { Text("Диалог") }
@@ -295,7 +304,7 @@ class ChatImeAndBackTest {
                                     {}, {}, {})
                             } else if (section == AppSection.MESSENGER_CHAT) {
                                 MessengerChatContent(
-                                    onCall = {}, dialog = dialog, messages = messages,
+                                    dialog = dialog, messages = messages,
                                     decryptedE2ee = emptyMap(), onEncryptedPreview = { _, done -> done(null, null) },
                                     e2eeReceiveError = null, onRetryE2ee = {}, pendingEncryptedIds = emptyList(),
                                     pendingEncryptedLoading = false, onRetryPendingEncrypted = {},
@@ -312,6 +321,7 @@ class ChatImeAndBackTest {
                             } else Text("Список: ${section.name}")
                         }
                     }
+                }
                 }
             }
         }
@@ -362,6 +372,28 @@ class ChatImeAndBackTest {
         compose.runOnIdle { section = initialSection; actualHeader = true }
         compose.onNodeWithTag("pubchat-section-header").assertIsDisplayed()
         compose.onNodeWithText("Проверка сообщения 27").assertIsDisplayed()
+        val header = compose.onNodeWithTag("pubchat-section-header").fetchSemanticsNode().boundsInRoot
+        val attachmentName = if (initialSection == AppSection.SPACE)
+            "Добавить файл, голосовое или видеосообщение" else "Отправить файл со сквозным шифрованием"
+        val attachment = compose.onNodeWithContentDescription(attachmentName).fetchSemanticsNode().boundsInRoot
+        val input = compose.onNodeWithTag("chat-composer-input").fetchSemanticsNode().boundsInRoot
+        val send = compose.onNodeWithContentDescription("Отправить сообщение").fetchSemanticsNode().boundsInRoot
+        val px = compose.activity.resources.displayMetrics.density
+        assertTrue("Attachment touch target: $attachment", attachment.height >= minTouch && attachment.width >= minTouch)
+        assertTrue("Composer controls share bottom alignment", kotlin.math.abs(attachment.bottom - input.bottom) <= 2 * px &&
+            kotlin.math.abs(send.bottom - input.bottom) <= 2 * px)
+        if (initialSection == AppSection.MESSENGER_CHAT) {
+            val privacy = compose.onNodeWithTag("dm-privacy-panel").fetchSemanticsNode().boundsInRoot
+            assertTrue("No separate call row between header and privacy", kotlin.math.abs(privacy.top - header.bottom) <= 2 * px)
+            for (label in listOf("Голосовой звонок", "Видеозвонок")) {
+                val node = compose.onNodeWithContentDescription(label).assertIsDisplayed()
+                val bounds = node.fetchSemanticsNode().boundsInRoot
+                assertTrue("Call control remains 48dp and within header", bounds.width >= minTouch &&
+                    bounds.height >= minTouch && bounds.top >= header.top && bounds.bottom <= header.bottom)
+                node.performClick()
+            }
+            compose.runOnIdle { assertEquals(listOf(false, true), calls) }
+        }
         screenshot("ux-$kind-$width-real-header")
         compose.onNodeWithTag("chat-composer-input").performClick()
         compose.waitUntil(15_000) { imeBottom() > 0 }

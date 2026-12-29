@@ -1361,15 +1361,22 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 },
                 subtitle = when (section) {
                     AppSection.SPACE -> "● ${connectionLabel(connection)}"
-                    AppSection.MESSENGER, AppSection.MESSENGER_CHAT -> connectionLabel(messengerConnection)
+                    AppSection.MESSENGER -> connectionLabel(messengerConnection)
+                    AppSection.MESSENGER_CHAT -> listOfNotNull(connectionLabel(messengerConnection),
+                        activeDialog?.handle?.let { "@$it" }).joinToString(" · ")
                     else -> "@${state.handle}"
                 },
-                connected = section == AppSection.SPACE && connection == "connected",
+                connected = (section == AppSection.SPACE && connection == "connected") ||
+                    (section == AppSection.MESSENGER_CHAT && messengerConnection == "connected"),
                 backLabel = if (section == AppSection.SPACE) "К списку пространств" else "Назад",
                 onBack = if (backAvailable) ::navigateBack else null,
                 showInfo = section == AppSection.SPACE,
                 onInfo = if (section == AppSection.SPACE && activeSpace != null) { { showRoomPanel = true } } else null,
                 onLogout = if (section == AppSection.PROFILE) { { controller.logout(onState) } } else null,
+                onCall = if (section == AppSection.MESSENGER_CHAT) ({ video ->
+                    activeDialog?.partnerUid?.let { startOutgoingCall(it, video) }
+                }) else null,
+                callsEnabled = activeDialog != null && messengerConnection == "connected",
             )
         },
         bottomBar = {
@@ -1521,10 +1528,6 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     }
                 )
                 AppSection.MESSENGER_CHAT -> MessengerChatContent(
-                    onCall = { video ->
-                        val peer = activeDialog?.partnerUid
-                        if (peer != null) startOutgoingCall(peer, video)
-                    },
                     dialog = activeDialog,
                     messages = conversations[activeDialog?.partnerUid].orEmpty(),
                     decryptedE2ee = e2eeDecrypted[state.accountUid + ":" + activeDialog?.partnerUid].orEmpty(),
@@ -2049,6 +2052,7 @@ internal fun PubChatSectionHeader(
     title: String, subtitle: String, connected: Boolean = false,
     backLabel: String = "Назад", onBack: (() -> Unit)? = null,
     showInfo: Boolean = false, onInfo: (() -> Unit)? = null, onLogout: (() -> Unit)? = null,
+    onCall: ((Boolean) -> Unit)? = null, callsEnabled: Boolean = false,
 ) {
     Row(
         Modifier.fillMaxWidth().statusBarsPadding().background(MaterialTheme.colorScheme.surface)
@@ -2059,7 +2063,8 @@ internal fun PubChatSectionHeader(
         if (onBack != null) IconButton(onClick = onBack, modifier = Modifier.size(48.dp).semantics { contentDescription = backLabel }) {
             Icon(painterResource(R.drawable.ic_back_arrow), contentDescription = null, modifier = Modifier.size(24.dp))
         }
-        Column(Modifier.weight(1f).let { if (onInfo != null) it.clickable(onClick = onInfo) else it }) {
+        Column(Modifier.weight(1f).padding(horizontal = if (onBack != null) 2.dp else 4.dp)
+            .let { if (onInfo != null) it.clickable(onClick = onInfo) else it }) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -2068,6 +2073,18 @@ internal fun PubChatSectionHeader(
         if (showInfo) IconButton(onClick = { onInfo?.invoke() }, enabled = onInfo != null,
             modifier = Modifier.size(48.dp).semantics { contentDescription = "Информация о пространстве" }) {
             Icon(painterResource(R.drawable.ic_space_info), contentDescription = null, modifier = Modifier.size(24.dp))
+        }
+        onCall?.let { call ->
+            IconButton(onClick = { call(false) }, enabled = callsEnabled,
+                colors = androidx.compose.material3.IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Голосовой звонок" }) {
+                Icon(painterResource(R.drawable.ic_audio_call), contentDescription = null, modifier = Modifier.size(22.dp))
+            }
+            IconButton(onClick = { call(true) }, enabled = callsEnabled,
+                colors = androidx.compose.material3.IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Видеозвонок" }) {
+                Icon(painterResource(R.drawable.ic_video_note), contentDescription = null, modifier = Modifier.size(22.dp))
+            }
         }
         if (onLogout != null) TextButton(onClick = onLogout) { Text("Выйти") }
     }
@@ -2350,11 +2367,17 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
             Text(it, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat-history"), state = listState,
-            reverseLayout = messages.isNotEmpty(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp, if (messages.isEmpty()) Alignment.Top else Alignment.Bottom)) {
-            if (messages.isEmpty()) item { Text(if (connection == "connected") "Здесь пока тихо. Начните разговор." else "Подключаем разговор…") }
+        if (messages.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth().testTag("chat-history").padding(horizontal = 24.dp),
+                contentAlignment = Alignment.Center) {
+                Text(if (connection == "connected") "Здесь пока тихо. Начните разговор." else "Подключаем разговор…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
+        } else LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat-history"), state = listState,
+            reverseLayout = true, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.Bottom)) {
             items(messages.asReversed(), key = ::messageRowKey) { message ->
                 val source = messages.find { it.uid == message.replyToUid }
                 RoomMessageCard(message, message.senderUid == currentAccountUid, source,
@@ -2563,7 +2586,7 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
         }
         Row(
             Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -2674,7 +2697,6 @@ private fun SpaceVoiceDraftReview(
 
 @Composable
 internal fun MessengerChatContent(
-    onCall: (Boolean) -> Unit,
     dialog: PubChatApi.DialogSummary?,
     messages: List<PubChatApi.ChatMessage>,
     decryptedE2ee: Map<String, E2eeInboundPayload>,
@@ -2841,19 +2863,6 @@ internal fun MessengerChatContent(
     BoxWithConstraints(Modifier.fillMaxSize()) {
       val privacyHeight = (maxHeight * .35f).coerceIn(48.dp, 190.dp)
       Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(dialog?.handle?.let { "@$it" } ?: dialog?.displayName.orEmpty(), Modifier.weight(1f),
-                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-            IconButton(onClick = { onCall(false) }, enabled = dialog != null && connection == "connected",
-                modifier = Modifier.size(48.dp).semantics { contentDescription = "Голосовой звонок" }) {
-                Icon(painterResource(R.drawable.ic_audio_call), contentDescription = null, modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
-            }
-            IconButton(onClick = { onCall(true) }, enabled = dialog != null && connection == "connected",
-                modifier = Modifier.size(48.dp).semantics { contentDescription = "Видеозвонок" }) {
-                Icon(painterResource(R.drawable.ic_video_note), contentDescription = null, modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
-            }
-        }
         val transportReady = encryption?.canUseLegacyTransport == true ||
             (encryption?.effectiveMode ==
                 ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE &&
@@ -2868,13 +2877,14 @@ internal fun MessengerChatContent(
                 encryption.cryptoReady -> "E2EE · защищённый режим"
                 else -> "E2EE не готово · отправка заблокирована"
             }
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(shortStatus, Modifier.weight(1f).testTag("dm-privacy-status"),
                     style = MaterialTheme.typography.bodySmall,
                     color = if (transportReady && !encryptionLoading && encryptionError == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
                 TextButton(onClick = { privacyExpanded = !privacyExpanded },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("dm-privacy-toggle")) {
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("dm-privacy-toggle"),
+                    contentPadding = PaddingValues(horizontal = 8.dp)) {
                     Text(if (privacyExpanded) "Свернуть" else "Подробнее")
                 }
             }
@@ -2936,10 +2946,17 @@ internal fun MessengerChatContent(
                 Modifier.padding(horizontal = 14.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat-history"), state = listState,
-            reverseLayout = messages.isNotEmpty(), contentPadding = PaddingValues(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp, if (messages.isEmpty()) Alignment.Top else Alignment.Bottom)) {
-            if (messages.isEmpty()) item { Text(if (connection == "connected") "Можно начать с простого «привет»." else "Загружаем личный разговор…") }
+        if (messages.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth().testTag("chat-history").padding(horizontal = 24.dp),
+                contentAlignment = Alignment.Center) {
+                Text(if (connection == "connected") "Можно начать с простого «привет»." else "Загружаем личный разговор…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
+        } else LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat-history"), state = listState,
+            reverseLayout = true, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.Bottom)) {
             items(messages.asReversed(), key = ::messageRowKey) { message ->
                 Column {
                     val trusted = decryptedE2ee[message.uid]
@@ -2988,7 +3005,9 @@ internal fun MessengerChatContent(
         ) { uri ->
             if (uri != null) onEncryptedAttach(uri)
         }
-        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface), verticalAlignment = Alignment.Bottom) {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             IconButton(
                 onClick = { encryptedPicker.launch("*/*") },
                 enabled = encryptedReady,
@@ -2996,7 +3015,7 @@ internal fun MessengerChatContent(
                     contentDescription = "Отправить файл со сквозным шифрованием"
                 },
             ) { Icon(painterResource(R.drawable.ic_encrypted_attachment), contentDescription = null, modifier = Modifier.size(24.dp)) }
-            Box(Modifier.weight(1f)) { Composer(draft, onDraft, sendEnabled, onSend, disabledHint =
+            Box(Modifier.weight(1f)) { Composer(draft, onDraft, sendEnabled, onSend, padded = false, disabledHint =
                 if (sending) "Отправка…" else if (connection != "connected") "Соединение…" else "Отправка недоступна") }
         }
 
@@ -3083,7 +3102,7 @@ private fun Composer(
 ) {
     val voiceMode = onVoiceTap != null && draft.isBlank()
     Row(Modifier.fillMaxWidth().then(if (padded) Modifier.padding(horizontal = 8.dp, vertical = 8.dp) else Modifier),
-        verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         BasicTextField(
             value = draft,
             onValueChange = onDraft,
@@ -3094,7 +3113,8 @@ private fun Composer(
             decorationBox = { field ->
                 // Keep the padding inside BasicTextField's decoration so its
                 // entire 48dp surface is the real focus/touch target.
-                Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp)) {
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
                     if (draft.isEmpty()) Text(if (enabled) "Сообщение…" else disabledHint,
                         fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     field()
