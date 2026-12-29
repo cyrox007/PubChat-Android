@@ -8,6 +8,7 @@ import ru.pubchat.app.core.calls.CallSignaling
 import ru.pubchat.app.core.calls.NativeCallEngine
 import ru.pubchat.app.core.calls.CallAudioRouter
 import ru.pubchat.app.core.calls.CallForegroundService
+import ru.pubchat.app.core.calls.canCompleteIncomingAcceptance
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -90,6 +91,7 @@ class AppController(context: Context) {
     private var callEngine: NativeCallEngine? = null
     private val callAudio = CallAudioRouter(appContext)
     private var offerPending: JSONObject? = null
+    private var acceptingOfferUid: String? = null
     private var callGeneration = 0L
     private var callConnectionEpoch = 0L
     private var reconnectAttempts = 0
@@ -1588,6 +1590,7 @@ class AppController(context: Context) {
         val hadCall = callEngine?.callUid != null || offerPending != null
         ++callGeneration
         offerPending = null
+        acceptingOfferUid = null
         callEngine?.release()
         callEngine = null
         callAudio.release()
@@ -1656,6 +1659,7 @@ class AppController(context: Context) {
                     "call_decline", "call_end" -> if (uid == callEngine?.callUid || uid == offerPending?.optString("call_uid")) {
                         ++callGeneration
                         offerPending = null
+                        acceptingOfferUid = null
                         callEngine?.end(false)
                         callAudio.release()
                         CallForegroundService.stop(appContext)
@@ -1685,19 +1689,29 @@ class AppController(context: Context) {
         }
     }
 
-    fun isPendingCall(callUid: String): Boolean = offerPending?.optString("call_uid") == callUid
+    fun pendingCallUid(): String? = offerPending?.optString("call_uid")?.takeIf { it.isNotBlank() && acceptingOfferUid == null }
+    fun isPendingCall(callUid: String): Boolean = pendingCallUid() == callUid
 
-    fun acceptCall() {
+    fun acceptCall(expectedCallUid: String) {
         val frame = offerPending ?: return
-        offerPending = null
+        if (!isPendingCall(expectedCallUid)) return
+        // Retain the offer while ICE configuration is fetched: remote end/cancel must invalidate this generation.
+        acceptingOfferUid = expectedCallUid
         val generation = ++callGeneration
         val peer = frame.optString("from_uid")
         val mode = frame.optString("mode", "audio")
+        callStatusCallback?.invoke("connecting", peer, mode)
         executor.execute {
             runCatching { authenticated { api.callIceConfig() } }
                 .onSuccess { ice -> main.post {
-                    if (generation != callGeneration) return@post
+                    if (!canCompleteIncomingAcceptance(generation, callGeneration, expectedCallUid,
+                        acceptingOfferUid, offerPending?.optString("call_uid"))) return@post
+                    offerPending = null
+                    acceptingOfferUid = null
                     runCatching {
+                        check(foreground && callSocket != null) { "Вызов больше недоступен" }
+                        check(appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                            (mode != "video" || appContext.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED)) { "Нет разрешения на медиа" }
                         callAudio.start(mode == "video")
                         CallForegroundService.start(appContext, mode == "video")
                         callEngine?.begin(peer, mode == "video", ice, frame.optString("call_uid"))
@@ -1706,7 +1720,10 @@ class AppController(context: Context) {
                     }.onFailure { callEngine?.end(false); CallForegroundService.stop(appContext); callAudio.release(); callSocket?.send(peer, frame.optString("call_uid"), "call_decline", JSONObject().put("reason", "media_unavailable")); callStatusCallback?.invoke("error", peer, mode) }
                 } }
                 .onFailure { main.post {
-                    if (generation != callGeneration) return@post
+                    if (!canCompleteIncomingAcceptance(generation, callGeneration, expectedCallUid,
+                        acceptingOfferUid, offerPending?.optString("call_uid"))) return@post
+                    offerPending = null
+                    acceptingOfferUid = null
                     callSocket?.send(peer, frame.optString("call_uid"), "call_decline", JSONObject().put("reason", "media_unavailable"))
                     callStatusCallback?.invoke("error", peer, mode)
                 } }
@@ -1722,6 +1739,7 @@ class AppController(context: Context) {
                 "call_decline", JSONObject().put("reason", "declined"))
         } else callEngine?.end(!decline)
         offerPending = null
+        acceptingOfferUid = null
         callAudio.release()
         CallForegroundService.stop(appContext)
         callStatusCallback?.invoke("ended", null, "audio")
@@ -1750,6 +1768,7 @@ class AppController(context: Context) {
         callSocket = null
         callStatusCallback = null
         offerPending = null
+        acceptingOfferUid = null
     }
 
     fun closeSpace() {

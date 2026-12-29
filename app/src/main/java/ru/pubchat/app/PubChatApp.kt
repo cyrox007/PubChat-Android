@@ -1,6 +1,9 @@
 package ru.pubchat.app
 
 import ru.pubchat.app.core.calls.shouldShowCallDialog
+import ru.pubchat.app.core.calls.IncomingCallPermissionRequest
+import ru.pubchat.app.core.calls.IncomingPermissionDecision
+import ru.pubchat.app.core.calls.incomingPermissionDecision
 import ru.pubchat.app.core.media.SpaceVoiceRecorder
 import ru.pubchat.app.core.auth.AuthFormRules
 import androidx.compose.foundation.layout.imePadding
@@ -1241,39 +1244,57 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         }
     }
 
-    fun hasCallPermissions(video: Boolean): Boolean {
-        val activity = callActivity ?: return false
-        val permissions = if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
-            else arrayOf(Manifest.permission.RECORD_AUDIO)
-        val missing = permissions.filter { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isNotEmpty()) {
-            activity.requestPermissions(missing.toTypedArray(), 4021)
-            return false
+    var pendingIncomingPermission by remember(state.accountUid) { mutableStateOf<IncomingCallPermissionRequest?>(null) }
+    var incomingPermissionError by remember(state.accountUid, controller.pendingCallUid(), callPeer, callMode) { mutableStateOf<String?>(null) }
+    val incomingPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { granted ->
+        val pending = pendingIncomingPermission
+        pendingIncomingPermission = null
+        if (pending != null) {
+            fun grantedPermission(permission: String) = granted[permission] == true ||
+                callActivity?.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+            when (incomingPermissionDecision(pending, state.accountUid, controller.pendingCallUid(),
+                callMode == "video", foreground && callPhase == "incoming",
+                grantedPermission(Manifest.permission.RECORD_AUDIO), grantedPermission(Manifest.permission.CAMERA))) {
+                IncomingPermissionDecision.ACCEPT -> controller.acceptCall(pending.callUid)
+                IncomingPermissionDecision.DENIED -> incomingPermissionError =
+                    "Для ответа необходим доступ к микрофону" + if (pending.video) " и камере." else "."
+                IncomingPermissionDecision.STALE -> Unit // Never answer a replacement or ended call.
+            }
         }
-        return true
     }
 
-    LaunchedEffect(incomingAction, callPhase, callPeer) {
+    fun answerIncoming(expectedUid: String?) {
+        val activity = callActivity ?: run { incomingPermissionError = "Не удалось запросить разрешения на звонок"; return }
+        if (!foreground || callPhase != "incoming" || expectedUid == null || !controller.isPendingCall(expectedUid) ||
+            pendingIncomingPermission != null || pendingOutgoingCall != null) return
+        val video = callMode == "video"
+        incomingPermissionError = null
+        val needed = if (video) listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+            else listOf(Manifest.permission.RECORD_AUDIO)
+        val missing = needed.filter { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) controller.acceptCall(expectedUid)
+        else {
+            pendingIncomingPermission = IncomingCallPermissionRequest(state.accountUid, expectedUid, video)
+            runCatching { incomingPermissionLauncher.launch(missing.toTypedArray()) }.onFailure {
+                pendingIncomingPermission = null
+                incomingPermissionError = "Не удалось запросить разрешения на звонок"
+            }
+        }
+    }
+
+    LaunchedEffect(incomingAction, callPhase, callPeer, foreground) {
         val pending = incomingAction ?: return@LaunchedEffect
-        if (callPhase != "incoming") return@LaunchedEffect
-        // The app has fetched a fresh, authenticated offer via its calls API.
-        // A stale notification for another call is never acted on.
+        if (callPhase != "incoming" || !foreground) return@LaunchedEffect
+        // The notification must still correspond to the fresh authenticated offer.
         if (!controller.isPendingCall(pending.callUid)) {
             onCallActionConsumed()
             return@LaunchedEffect
         }
         when (pending.kind) {
             "decline" -> { controller.endCall(decline = true); onCallActionConsumed() }
-            "answer" -> {
-                if (hasCallPermissions(callMode == "video")) {
-                    controller.acceptCall()
-                    onCallActionConsumed()
-                } else {
-                    // No microphone/camera activation from background.
-                    // Leave UI visible for the user to approve permissions.
-                    onCallActionConsumed()
-                }
-            }
+            "answer" -> { answerIncoming(pending.callUid); onCallActionConsumed() }
         }
     }
 
@@ -1293,6 +1314,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                         "error", "disconnected" -> "Не удалось установить соединение"
                         else -> "Подключение…"
                     })
+                    if (callPhase == "incoming") incomingPermissionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     Text("Медиа шифруется транспортом WebRTC. Проверенного E2EE звонка пока нет.",
                         style = MaterialTheme.typography.bodySmall)
                     if (callMode == "video" && callPhase in listOf("connecting", "video_track", "active")) {
@@ -1332,8 +1354,9 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
             },
             confirmButton = {
                 if (callPhase == "incoming") {
-                    TextButton(onClick = { if (hasCallPermissions(callMode == "video")) controller.acceptCall() }) {
-                        Text("Ответить")
+                    TextButton(onClick = { answerIncoming(controller.pendingCallUid()) },
+                        enabled = pendingIncomingPermission == null && pendingOutgoingCall == null) {
+                        Text(if (pendingIncomingPermission != null) "Проверяем разрешения…" else "Ответить")
                     }
                 }
             },
