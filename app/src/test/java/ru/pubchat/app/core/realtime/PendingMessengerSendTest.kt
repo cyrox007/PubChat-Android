@@ -138,4 +138,21 @@ class PendingMessengerSendTest {
         assertFalse(requireNotNull(retry.fail(SendFailure("Отказ", true), 2)).canDismiss)
         assertFalse(requireNotNull(refused.begin().fail(SendFailure("Старый кадр", true))).canDismiss)
     }
+    @Test fun ordinaryAttachmentAcknowledgementDoesNotClearTextDraftOrPermitUnknownDiscard() {
+        val drafts = DraftMemory()
+        drafts.write("peer", "Текстовый черновик")
+        val book = PendingMessengerBook()
+        val file = PlainMessageAttachment.prepare("owner", "peer", "fixture.pdf", "application/pdf", byteArrayOf(1,2,3))
+        val send = PendingMessengerSend("attachment", "peer", "", plainAttachment = file)
+        assertTrue(book.stageAttachment(send))
+        assertFalse(book.confirm("attachment", "peer", drafts))
+        assertTrue(book.begin(requireNotNull(book.get("peer"))))
+        assertTrue(book.uncertain("attachment", 1))
+        assertFalse(book.discardUnsentOrRejectedAttachment("peer", "attachment"))
+        assertFalse(book.begin(PendingMessengerSend("new", "peer", "Другой")))
+        assertTrue(book.begin(requireNotNull(book.get("peer"))))
+        assertEquals("attachment", book.get("peer")?.frontId)
+        assertTrue(book.confirm("attachment", "peer", drafts))
+        assertEquals("Текстовый черновик", drafts.read("peer"))
+    }
 }

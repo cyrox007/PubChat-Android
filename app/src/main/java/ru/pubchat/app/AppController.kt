@@ -1228,6 +1228,34 @@ class AppController(context: Context) {
         }
     }
 
+    /** Local comparison of public identities only. Does not acknowledge, verify, register or claim a prekey. */
+    internal fun loadPeerSafetyNumbers(ownerUid: String, peerUid: String,
+        onResult: (ru.pubchat.app.core.crypto.SafetyNumberComparison?, String?) -> Unit) {
+        val epoch = messengerEpoch
+        val subscription = messengerSubscription
+        if (subscription == null || subscription.activePeerUid != peerUid || subscription.currentAccountUid != ownerUid) {
+            onResult(null, "Диалог изменился. Откройте проверку заново."); return
+        }
+        executor.execute {
+            runCatching { authenticated {
+                check(api.me().accountUid == ownerUid)
+                fun checkMode() {
+                    val policy = api.messengerEncryption(peerUid)
+                    check(policy.effectiveMode == ru.pubchat.app.core.network.ConversationEffectiveMode.E2EE && policy.cryptoReady)
+                }
+                checkMode()
+                val result = ru.pubchat.app.core.network.E2eeTrustedDirectoryLoader(api, cryptoDeviceStore, peerDirectoryTrustStore)
+                    .loadSafetyNumbers(ownerUid, peerUid)
+                checkMode()
+                result
+            } }.onSuccess { result -> main.post {
+                if (epoch == messengerEpoch && messengerSubscription === subscription && subscription.activePeerUid == peerUid &&
+                    result.matches(ownerUid, peerUid)) onResult(result, null)
+                else onResult(null, "Диалог изменился. Откройте проверку заново.")
+            } }.onFailure { main.post { onResult(null, "Не удалось получить актуальные коды. Проверьте режим E2EE, своё устройство и изменения каталога.") } }
+        }
+    }
+
     /** Call ONLY after explicit user acknowledgement; does not mark a safety number verified. */
     internal fun acknowledgePeerDirectoryChange(
         ownerUid: String,

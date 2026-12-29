@@ -592,7 +592,7 @@ class ChatImeAndBackTest {
                                     directoryBusy = false, directoryChanged = false, onCheckDirectory = {},
                                     onAcknowledgeDirectory = {}, onSaveAttachment = { _, _, done -> done(null) },
                                     onPreviewAttachment = { _, done -> done(null, null) },
-                                    onEncryptedAttach = {}, draft = draft, onDraft = { draft = it },
+                                    onEncryptedAttach = {}, canSelectPlainAttachment = true, draft = draft, onDraft = { draft = it },
                                     selectedUid = null, onSelect = {}, actionMode = null, actionDraft = "",
                                     onActionMode = {}, onActionDraft = {}, onSend = {}, onAction = {},
                                 )

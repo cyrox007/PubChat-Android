@@ -580,6 +580,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     var dmDirectoryInspection by remember { mutableStateOf<PeerDirectoryInspection?>(null) }
     var dmDirectoryMessage by remember { mutableStateOf<String?>(null) }
     var dmDirectoryBusy by remember { mutableStateOf(false) }
+    var safetyDialogPeer by remember(state.accountUid) { mutableStateOf<String?>(null) }
     var dmEncryptionGeneration by remember { mutableStateOf(0) }
     var selectedMessageUid by remember { mutableStateOf<String?>(null) }
     var actionMode by remember { mutableStateOf<String?>(null) }
@@ -1390,6 +1391,17 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
     reportTarget?.let { target ->
         ru.pubchat.app.ui.components.MessageReportDialog(state.accountUid, target, controller) { reportTarget = null }
     }
+    val canCompareSafety = section == AppSection.MESSENGER_CHAT &&
+        ru.pubchat.app.ui.components.safetyNumberUiAvailable(dmEncryption, dmEncryptionLoading, dmEncryptionError,
+            dmDirectoryInspection?.requiresAcknowledgement == true) && !dmDirectoryBusy
+    LaunchedEffect(canCompareSafety, activeDialog?.partnerUid) {
+        if (!canCompareSafety || safetyDialogPeer != activeDialog?.partnerUid) safetyDialogPeer = null
+    }
+    safetyDialogPeer?.takeIf { canCompareSafety && it == activeDialog?.partnerUid }?.let { peer ->
+        ru.pubchat.app.ui.components.SafetyNumberDialog(state.accountUid, peer,
+            load = { done -> controller.loadPeerSafetyNumbers(state.accountUid, peer, done) },
+            onDismiss = { safetyDialogPeer = null })
+    }
     if (showRoomPanel) activeSpace?.let { space ->
         RoomControlPanel(space, state.accountUid, controller,
             onClose = { showRoomPanel = false },
@@ -1648,6 +1660,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     directoryChanged = dmDirectoryInspection?.requiresAcknowledgement == true,
                     onCheckDirectory = ::inspectDirectory,
                     onAcknowledgeDirectory = ::acknowledgeDirectory,
+                    onCompareSafetyNumbers = { if (canCompareSafety) safetyDialogPeer = activeDialog?.partnerUid },
                     onSaveAttachment = { attachment, destination, done ->
                         controller.saveAttachment(attachment, destination, done)
                     },
@@ -1728,8 +1741,9 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                                 messengerError = "Подтверждение файла не получено. Проверьте историю или повторите ту же отправку."
                         }
                         controller.sendPlainPrivateAttachment(owner, peer, attachment, pending.frontId, stillCurrent = {
-                            isActiveDialog(peer) && memory.dmSends.get(peer)?.frontId == pending.frontId &&
-                                generation == dmEncryptionGeneration && dmEncryption?.canUseLegacyTransport == true &&
+                            isActiveDialog(peer) && memory.dmSends.get(peer)?.let {
+                                it.frontId == pending.frontId && it.attempt == attempt && it.sending
+                            } == true && generation == dmEncryptionGeneration && dmEncryption?.canUseLegacyTransport == true &&
                                 !dmEncryptionLoading && dmEncryptionError == null
                         }) { queued, error ->
                             if (!queued && memory.dmSends.fail(pending.frontId, SendFailure(error ?: "Файл не отправлен", true), attempt)
@@ -2936,6 +2950,7 @@ internal fun MessengerChatContent(
     onPreparePlainAttachment: (String, android.net.Uri) -> Unit = { _, _ -> },
     onSendPlainAttachment: () -> Unit = {},
     onDiscardPlainAttachment: () -> Unit = {},
+    onCompareSafetyNumbers: (() -> Unit)? = null,
 ) {
     val listState = rememberChatTimelineState(dialog?.partnerUid, messages.lastOrNull()?.let(::messageRowKey))
     val context = LocalContext.current
@@ -3117,6 +3132,13 @@ internal fun MessengerChatContent(
                 color = if (directoryChanged) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant) }
             if (pendingEncryptedLoading) {
                 Text("Проверяем незавершённые E2EE-отправки…", Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+            }
+            if (privacyExpanded && onCompareSafetyNumbers != null && dialog != null &&
+                ru.pubchat.app.ui.components.safetyNumberUiAvailable(encryption, encryptionLoading, encryptionError, directoryChanged)) {
+                TextButton(onClick = onCompareSafetyNumbers, enabled = !directoryBusy,
+                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("Сравнить коды устройств")
+                }
             }
             pendingEncryptedIds.forEach { frontId ->
                 TextButton(

@@ -32,6 +32,19 @@ internal class E2eeTrustedDirectoryLoader(
         }
     }
 
+    /** Display-only comparison: no prekey claim, no trust/verification write, no new identity. */
+    fun loadSafetyNumbers(ownerAccountUid: String, peerAccountUid: String): ru.pubchat.app.core.crypto.SafetyNumberComparison {
+        val local = requireNotNull(identityStore.read(ownerAccountUid)) { "Local crypto-device identity unavailable" }
+        require(local.accountUid == ownerAccountUid)
+        val own = checked(ownerAccountUid, ownerAccountUid)
+        val peer = checked(ownerAccountUid, peerAccountUid)
+        val localDescriptor = ru.pubchat.app.core.crypto.SafetyPublicDevice(local.accountUid, local.deviceUid, local.signingPublic, local.dhPublic)
+        val result = ru.pubchat.app.core.crypto.SafetyNumberV1.comparison(localDescriptor, peerAccountUid, own, peer)
+        ru.pubchat.app.core.crypto.SafetyNumberV1.requireUnchanged(own, checked(ownerAccountUid, ownerAccountUid))
+        ru.pubchat.app.core.crypto.SafetyNumberV1.requireUnchanged(peer, checked(ownerAccountUid, peerAccountUid))
+        return result
+    }
+
     /**
      * First read and validate BOTH directories, then claim the peer's one-time
      * prekeys, validate all signatures/identities and re-read BOTH directories.
