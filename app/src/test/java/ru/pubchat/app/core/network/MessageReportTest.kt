@@ -15,6 +15,22 @@ class MessageReportTest {
             assertNull(reportTarget(MessageReportSource.MESSENGER, invalid, "owner"))
         }
     }
+    @Test fun repeatedCanonicalIncomingRemainsReportableButPendingDoesNot() {
+        val incoming = message.copy(receiverUid = "owner", frontId = "server-correlation")
+        val replay = mergeCanonicalMessage(listOf(incoming), incoming).single()
+        assertEquals("sent", replay.deliveryState)
+        assertEquals(sourceUid, reportTarget(MessageReportSource.MESSENGER, replay, "owner")?.uid)
+        assertEquals(sourceUid, reportTarget(MessageReportSource.SPACE, replay, "owner")?.uid)
+        for (state in listOf("sending", "uncertain", "rejected", "unknown")) {
+            assertNull(reportTarget(MessageReportSource.MESSENGER, replay.copy(deliveryState = state), "owner"))
+        }
+        for (invalid in listOf(replay.copy(uid = "local:server-correlation"), replay.copy(senderUid = "owner"),
+            replay.copy(senderUid = null), replay.copy(receiverUid = "another"), replay.copy(contentType = "e2ee"),
+            replay.copy(contentType = "deleted"), replay.copy(frontId = sourceUid))) {
+            assertNull(reportTarget(MessageReportSource.MESSENGER, invalid, "owner"))
+        }
+    }
+
     @Test fun onlyServerContractFieldsAreSent() {
         val json=messageReportPayload(target, ReportCategory.SPAM, "  explanation  ")
         assertEquals(setOf("source_type","source_uid","category","description"),json.keys().asSequence().toSet())

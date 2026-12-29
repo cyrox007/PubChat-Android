@@ -13,10 +13,12 @@ internal enum class ReportCategory(val code: String, val label: String) {
 internal data class MessageReportTarget(val source: MessageReportSource, val uid: String, val preview: String)
 private fun validUuid(value: String): Boolean = runCatching { UUID.fromString(value).toString().equals(value, ignoreCase = true) }.getOrDefault(false)
 internal fun reportTarget(source: MessageReportSource, message: PubChatApi.ChatMessage, owner: String): MessageReportTarget? {
-    // Never use a decrypted projection here; only server messages are eligible.
+    // Never use a decrypted projection here; only canonical server messages are eligible.
+    // A repeated canonical WS message is projected as "sent" by mergeCanonicalMessage;
+    // that is confirmed, unlike a local sending/uncertain/rejected optimistic entry.
     if (!validUuid(message.uid) || message.senderUid.isNullOrBlank() || message.senderUid == owner ||
         message.contentType !in setOf("text", "audio", "voice", "image", "video", "file") ||
-        message.deliveryState != null || message.uid == message.frontId ||
+        (message.deliveryState != null && message.deliveryState != "sent") || message.uid == message.frontId ||
         (source == MessageReportSource.MESSENGER && message.receiverUid != null && message.receiverUid != owner)) return null
     val preview = if (message.attachments.isNotEmpty()) "Вложение: " + message.attachments.joinToString { it.name }
         else if (message.contentType == "text") message.content else "Сообщение с вложением"
