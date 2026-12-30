@@ -36,7 +36,7 @@ class AuthFlowIntegrationTest {
                         1 -> {status=422;body="""{"detail":{"error_type":"password_policy_temporarily_unavailable"}}"""}
                         2 -> {status=429;req.responseHeaders.set("Retry-After","2");body="""{"detail":{"error_type":"rate_limited"}}"""}
                         3 -> {status=503;req.responseHeaders.set("Retry-After","1.5junk");body="""{"detail":{"error_type":"identity_busy"}}"""}
-                        else -> {req.responseHeaders.set("Set-Cookie","refresh_token=synthetic; Path=/");body="""{"status":"ok","account":{"uid":"synthetic"},"persona":{"handle":"synthetic"},"access_token":"synthetic"}"""}
+                        else -> {req.responseHeaders.set("Set-Cookie","refresh_token=synthetic; Path=/");body="""{"status":"ok","account":{"uid":"synthetic"},"persona":{"uid":"synthetic-persona","handle":"synthetic"},"access_token":"synthetic"}"""}
                     }
                 }
                 "/identity/v2/login" -> {
@@ -91,6 +91,7 @@ class AuthFlowIntegrationTest {
                 return try {
                     val result=api.register(form.handle,form.name,form.email.ifBlank { null },form.password,form.intent)
                     assertEquals("synthetic",result.accountUid)
+                    assertEquals("synthetic-persona",result.personaUid)
                     form.completeSubmission()
                     200
                 } catch(failure:PubChatApi.ApiFailure) {

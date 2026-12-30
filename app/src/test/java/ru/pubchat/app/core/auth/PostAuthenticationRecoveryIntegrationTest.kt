@@ -31,7 +31,7 @@ class PostAuthenticationRecoveryIntegrationTest {
         val catalogCalls = AtomicInteger()
         val identityChecks = AtomicInteger()
         val refreshPosts = AtomicInteger()
-        val syntheticIdentity = """{"status":"ok","account":{"uid":"synthetic-owner"},"persona":{"handle":"synthetic"}}"""
+        val syntheticIdentity = """{"status":"ok","account":{"uid":"synthetic-owner"},"persona":{"uid":"synthetic-persona","handle":"synthetic"}}"""
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { req ->
             var status = 200
@@ -79,6 +79,8 @@ class PostAuthenticationRecoveryIntegrationTest {
             var clears = 0
             val api = PubChatApi({"synthetic-device"}, {access}, {refresh}, "http://127.0.0.1:${server.address.port}")
             fun persist(identity: PubChatApi.Identity) {
+                assertEquals("synthetic-owner", identity.accountUid)
+                assertEquals("synthetic-persona", identity.personaUid)
                 access = requireNotNull(identity.accessToken)
                 refresh = requireNotNull(identity.refreshCookie)
             }
@@ -120,6 +122,7 @@ class PostAuthenticationRecoveryIntegrationTest {
                 assertEquals(1, catalogCalls.get())
             } else {
                 assertTrue(retry is SessionBootstrap.Result.Ready)
+                assertEquals("synthetic-persona", (retry as SessionBootstrap.Result.Ready).identity.personaUid)
                 assertEquals(2, catalogCalls.get())
                 assertEquals(0, clears)
                 assertEquals("synthetic-access", access)

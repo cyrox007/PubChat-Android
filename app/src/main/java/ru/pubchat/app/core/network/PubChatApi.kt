@@ -31,6 +31,7 @@ class PubChatApi(
         val socialIntent: String?,
         val city: String? = null,
         val country: String? = null,
+        val personaUid: String,
     )
 
     enum class DMConsentPolicy(val code: String, val label: String, val description: String) {
@@ -677,6 +678,14 @@ class PubChatApi(
 
     fun pendingIncomingCall(): JSONObject? = JSONObject(request("GET", "/calls/v1/pending-offer").body).optJSONObject("offer")
 
+    internal fun reportMessage(target: MessageReportTarget, category: ReportCategory, description: String): ReportReceipt =
+        parseReportReceipt(JSONObject(request("POST", "/trust-safety/v1/reports", messageReportPayload(target, category, description)).body), target, category)
+
+    internal fun ownReports(offset: Int, limit: Int = 20): OwnReportPage {
+        require(offset >= 0 && limit in 1..100)
+        return parseOwnReports(JSONObject(request("GET", "/trust-safety/v1/me/reports?limit=$limit&offset=$offset").body), offset, limit)
+    }
+
     fun editPrivateMessage(messageUid: String, content: String) {
         request("PATCH", "/messages/v2/messenger/$messageUid", JSONObject().put("content", content.trim()))
     }
@@ -783,9 +792,11 @@ class PubChatApi(
         val account = root.optJSONObject("account")
         val user = root.optJSONObject("user")
         val persona = root.optJSONObject("persona")
+        val accountUid = account?.optString("uid")?.takeIf { it.isNotBlank() && it != "null" }
+            ?: user?.optString("uid")?.takeIf { it.isNotBlank() && it != "null" }
+            ?: error("Сервер не подтвердил Account UID")
         return Identity(
-            accountUid = account?.optString("uid")?.takeIf { it.isNotBlank() }
-                ?: user?.optString("uid")?.takeIf { it.isNotBlank() }.orEmpty(),
+            accountUid = accountUid,
             accessToken = root.optNullableString("access_token"),
             refreshCookie = cookie,
             displayName = user?.optString("display_name")?.takeIf { it.isNotBlank() }
@@ -799,6 +810,7 @@ class PubChatApi(
             socialIntent = persona?.optNullableString("social_intent") ?: user?.optNullableString("social_intent"),
             city = persona?.optNullableString("city"),
             country = persona?.optNullableString("country"),
+            personaUid = identityPersonaUid(root),
         )
     }
 
@@ -1070,3 +1082,11 @@ internal fun parseDMConsentResponse(body: String): PubChatApi.DMConsentSnapshot 
 /** The PATCH is partial: all other privacy fields remain unchanged. */
 internal fun dmConsentPayload(policy: PubChatApi.DMConsentPolicy): JSONObject =
     JSONObject().put("dm_policy", policy.code)
+
+/** Private /me projection contains the immutable Persona UID, never a handle. */
+internal fun identityPersonaUid(root: JSONObject): String {
+    val canonical = root.optJSONObject("persona")?.optString("uid")?.takeIf { it.isNotBlank() && it != "null" }
+    val compatibility = root.optJSONObject("user")?.optString("persona_uid")?.takeIf { it.isNotBlank() && it != "null" }
+    require(canonical == null || compatibility == null || canonical == compatibility) { "Несогласованный Persona UID" }
+    return canonical ?: compatibility ?: error("Сервер не подтвердил Persona UID")
+}
