@@ -272,4 +272,54 @@ class PendingMessengerSendTest {
         assertEquals(rejected, rejected.begin())
         assertEquals(1, rejected.begin().attempt)
     }
+
+    @Test fun locallyUnsentAttemptsDoNotMakeTheFirstActualUploadRejectionAmbiguous() {
+        val book = PendingMessengerBook()
+        val drafts = DraftMemory()
+        drafts.write("peer", "Черновик")
+        val file = PlainMessageAttachment.prepare("owner", "peer", "bad.pdf", "application/pdf", byteArrayOf(1))
+        assertTrue(book.stageAttachment(PendingMessengerSend("fixed", "peer", "", plainAttachment = file)))
+        repeat(2) { index ->
+            assertTrue(book.begin(requireNotNull(book.get("peer"))))
+            assertTrue(book.fail("fixed", SendFailure("Локальная политика", true, notDispatched = true), index + 1))
+        }
+        assertTrue(book.begin(requireNotNull(book.get("peer"))))
+        assertTrue(book.fail("fixed", realtimeSendFailure("error", "upload_content_mismatch")))
+        assertTrue(requireNotNull(book.get("peer")).retryBlocked)
+        assertTrue(book.discardUnsentOrRejectedAttachment("peer", "fixed"))
+        assertEquals("Черновик", drafts.read("peer"))
+    }
+
+    @Test fun localSpaceRejectionThenFirstActualServerRefusalIsDismissible() {
+        val first = RoomPendingSend("room-id", "room", "Текст", null).begin()
+        val local = requireNotNull(first.fail(SendFailure("Соединение ещё не готово", true, notDispatched = true), first.attempt))
+        val retry = local.begin()
+        assertTrue(requireNotNull(retry.fail(realtimeSendFailure("error", "capability_restricted"))).canDismiss)
+    }
+
+
+    @Test fun localFailureAfterUnknownTransportDoesNotReleaseIdentityEvenAfterFurtherRetry() {
+        val book = PendingMessengerBook()
+        val drafts = DraftMemory()
+        drafts.write("peer", "Черновик")
+        val file = PlainMessageAttachment.prepare("owner", "peer", "bad.pdf", "application/pdf", byteArrayOf(1))
+        assertTrue(book.stageAttachment(PendingMessengerSend("fixed", "peer", "", plainAttachment = file)))
+        assertTrue(book.begin(requireNotNull(book.get("peer"))))
+        assertTrue(book.uncertain("fixed", 1))
+        assertTrue(book.begin(requireNotNull(book.get("peer"))))
+        val local = SendFailure("Политика изменилась", true, notDispatched = true)
+        assertFalse(book.fail("fixed", local, 1)) // stale callback cannot relabel the current attempt
+        assertTrue(book.fail("fixed", local, 2))
+        assertTrue(requireNotNull(book.get("peer")).currentAttemptNotDispatched)
+        assertTrue(requireNotNull(book.get("peer")).priorUncertainAttempt)
+        assertTrue(book.begin(requireNotNull(book.get("peer"))))
+        assertTrue(book.fail("fixed", realtimeSendFailure("error", "upload_content_mismatch")))
+        assertNull(book.get("peer")?.rejectionReason)
+        assertFalse(book.discardUnsentOrRejectedAttachment("peer", "fixed"))
+        assertFalse(book.begin(PendingMessengerSend("other", "peer", "Новый")))
+        drafts.write("peer", "Новая редакция")
+        assertTrue(book.confirm("fixed", "peer", drafts))
+        assertEquals("Новая редакция", drafts.read("peer"))
+    }
+
 }

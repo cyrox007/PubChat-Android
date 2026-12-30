@@ -937,7 +937,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         val current = memory.roomSends[pending.roomUid]?.takeIf { it.frontId == pending.frontId } ?: return
         if (connection != "connected") {
             if (current.attempt == 0) failRoom(current.roomUid, current.frontId,
-                SendFailure("Соединение ещё не готово. Сообщение не отправлено.", true), current.attempt)
+                SendFailure("Соединение ещё не готово. Сообщение не отправлено.", true, notDispatched = true), current.attempt)
             return
         }
         // The initial optimistic record has attempt 0. Never double-dispatch an active attempt.
@@ -1757,7 +1757,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                             } == true && generation == dmEncryptionGeneration && dmEncryption?.canUseLegacyTransport == true &&
                                 !dmEncryptionLoading && dmEncryptionError == null
                         }) { queued, error ->
-                            if (!queued && memory.dmSends.fail(pending.frontId, SendFailure(error ?: "Файл не отправлен", true), attempt)
+                            if (!queued && memory.dmSends.fail(pending.frontId, SendFailure(error ?: "Файл не отправлен", true, notDispatched = true), attempt)
                                 && isActiveDialog(peer)) {
                                 messengerError = error ?: "Файл не отправлен"
                                 checkMessengerEncryption(peer)

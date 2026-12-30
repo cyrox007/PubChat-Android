@@ -8,6 +8,8 @@ data class SendFailure(
     val message: String,
     val definitive: Boolean = false,
     val permanentPayload: Boolean = false,
+    // True only when the exact local callback proves no message was queued or sent.
+    val notDispatched: Boolean = false,
 )
 
 /** Only correlated, pre-persistence backend error types are definitive.
@@ -54,16 +56,22 @@ internal data class RoomPendingSend(
     val rejectionReason: String? = null,
     val priorUncertainAttempt: Boolean = false,
     val retryBlocked: Boolean = false,
+    val priorTransportAttempt: Boolean = false,
+    val currentAttemptNotDispatched: Boolean = false,
 ) {
     fun begin() = if (retryBlocked) this else copy(status = "sending", attempt = attempt + 1, rejectionReason = null,
-        priorUncertainAttempt = priorUncertainAttempt || (attempt > 0 && rejectionReason == null))
+        priorUncertainAttempt = priorUncertainAttempt || (attempt > 0 && rejectionReason == null && !currentAttemptNotDispatched),
+        priorTransportAttempt = priorTransportAttempt || (attempt > 0 && !currentAttemptNotDispatched),
+        currentAttemptNotDispatched = false)
     fun fail(failure: SendFailure, exactAttempt: Int? = null): RoomPendingSend? {
         if (exactAttempt != null && attempt != exactAttempt) return null
-        if (failure.definitive && !priorUncertainAttempt && (exactAttempt != null || attempt <= 1))
-            return copy(status = "rejected", rejectionReason = failure.message,
+        val local = failure.definitive && failure.notDispatched && exactAttempt != null
+        val updated = copy(currentAttemptNotDispatched = currentAttemptNotDispatched || local)
+        if (failure.definitive && !priorUncertainAttempt && (exactAttempt != null || !priorTransportAttempt))
+            return updated.copy(status = "rejected", rejectionReason = failure.message,
                 retryBlocked = retryBlocked || failure.permanentPayload)
         if (status == "rejected") return null
-        return copy(status = "uncertain", rejectionReason = null, retryBlocked = false)
+        return updated.copy(status = "uncertain", rejectionReason = null, retryBlocked = false)
     }
     val canDismiss: Boolean get() = status == "rejected" && rejectionReason != null && !priorUncertainAttempt
 }

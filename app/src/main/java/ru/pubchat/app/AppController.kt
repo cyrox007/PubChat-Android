@@ -886,7 +886,7 @@ class AppController(context: Context) {
         onResult: (Boolean, SendFailure?) -> Unit,
     ) {
         if (content.isBlank() || frontId.isBlank()) {
-            onResult(false, SendFailure("Введите сообщение и идентификатор отправки", true))
+            onResult(false, SendFailure("Введите сообщение и идентификатор отправки", true, notDispatched = true))
             return
         }
         val currentEpoch = messengerEpoch
@@ -898,14 +898,14 @@ class AppController(context: Context) {
                         if (currentEpoch != messengerEpoch || messengerSubscription !== currentSubscription ||
                             currentSubscription?.activePeerUid != peerUid || messengerStatus != "connected"
                         ) {
-                            onResult(false, SendFailure("Диалог изменился или соединение прервалось. Повторите отправку.", true))
+                            onResult(false, SendFailure("Диалог изменился или соединение прервалось. Повторите отправку.", true, notDispatched = true))
                         } else {
                             val queued = messengerRealtime?.sendMessage(peerUid, content, frontId) == true
-                            onResult(queued, if (queued) null else SendFailure("Соединение ещё не готово. Сообщение не отправлено.", true))
+                            onResult(queued, if (queued) null else SendFailure("Соединение ещё не готово. Сообщение не отправлено.", true, notDispatched = true))
                         }
                     }
                 }
-                .onFailure { error -> main.post { onResult(false, SendFailure(messengerEncryptionError(error), true)) } }
+                .onFailure { error -> main.post { onResult(false, SendFailure(messengerEncryptionError(error), true, notDispatched = true)) } }
         }
     }
 
@@ -1459,7 +1459,7 @@ class AppController(context: Context) {
 
     fun replyRoomMessage(messageUid: String, content: String, frontId: String = java.util.UUID.randomUUID().toString(), onDone: (PubChatApi.ChatMessage?, SendFailure?) -> Unit) {
         if (content.isBlank()) {
-            onDone(null, SendFailure("Введите текст ответа", true))
+            onDone(null, SendFailure("Введите текст ответа", true, notDispatched = true))
             return
         }
         executor.execute {
