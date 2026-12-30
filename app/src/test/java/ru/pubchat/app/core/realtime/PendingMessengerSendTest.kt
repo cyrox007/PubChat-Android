@@ -209,6 +209,7 @@ class PendingMessengerSendTest {
             val failure = realtimeSendFailure("error", code)
             assertTrue(book.fail("original", failure))
             assertFalse(book.discardUnsentOrRejectedAttachment("peer", "original"))
+            assertFalse(requireNotNull(book.get("peer")).retryBlocked)
             assertFalse(book.begin(PendingMessengerSend("different", "peer", "Новый")))
             assertEquals("original", book.get("peer")?.frontId)
 
@@ -227,7 +228,48 @@ class PendingMessengerSendTest {
             assertFalse(rejectedRetry.canDismiss)
             assertEquals("room-id", rejectedRetry.frontId)
             assertEquals("Черновик", drafts.read("room"))
-            assertFalse(requireNotNull(rejected.begin().fail(failure)).canDismiss)
+            // The known permanent rejection must not become a retry with
+            // an unversioned error. The old failed attempt stays dismissible.
+            assertEquals(rejected, rejected.begin())
+            assertTrue(requireNotNull(rejected.begin().fail(failure)).canDismiss)
         }
+    }
+    @Test fun permanentlyRejectedFileCannotBeRetriedEvenThroughStaleCallback() {
+        for (code in listOf("upload_content_mismatch", "upload_type_not_allowed", "upload_too_large")) {
+            val drafts = DraftMemory()
+            drafts.write("peer", "Сохранённый текст")
+            val book = PendingMessengerBook()
+            val attachment = PlainMessageAttachment.prepare("owner", "peer", "bad.pdf", "application/pdf", byteArrayOf(1))
+            val send = PendingMessengerSend("old", "peer", "", plainAttachment = attachment)
+            assertTrue(book.stageAttachment(send))
+            val staged = requireNotNull(book.get("peer"))
+            assertTrue(book.begin(staged))
+            val failure = realtimeSendFailure("error", code)
+            assertTrue(book.fail("old", failure))
+            val rejected = requireNotNull(book.get("peer"))
+            assertFalse(code, book.begin(rejected))
+            assertFalse(code, book.begin(staged))
+            assertEquals(1, book.get("peer")?.attempt)
+            assertEquals(failure.message, book.get("peer")?.rejectionReason)
+            assertTrue(book.discardUnsentOrRejectedAttachment("peer", "old"))
+            assertFalse(book.begin(staged))
+            assertFalse(book.begin(rejected))
+            assertEquals("Сохранённый текст", drafts.read("peer"))
+            val newFile = PlainMessageAttachment.prepare("owner", "peer", "good.pdf", "application/pdf", byteArrayOf(2))
+            assertTrue(book.stageAttachment(send.copy(frontId = "new", plainAttachment = newFile)))
+            assertTrue(book.begin(requireNotNull(book.get("peer"))))
+            assertFalse(book.confirm("old", "peer", drafts))
+            assertTrue(book.confirm("new", "peer", drafts))
+            assertEquals("Сохранённый текст", drafts.read("peer"))
+        }
+    }
+
+    @Test fun permanentlyRejectedSpacePayloadCannotStartAnotherAttempt() {
+        val room = RoomPendingSend("old", "room", "Черновик", null).begin()
+        val failure = realtimeSendFailure("error", "upload_content_mismatch")
+        val rejected = requireNotNull(room.fail(failure))
+        assertTrue(rejected.canDismiss)
+        assertEquals(rejected, rejected.begin())
+        assertEquals(1, rejected.begin().attempt)
     }
 }

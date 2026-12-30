@@ -932,7 +932,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
             return
         }
         // The initial optimistic record has attempt 0. Never double-dispatch an active attempt.
-        if (current.attempt > 0 && current.status == "sending") return
+        if (current.retryBlocked || (current.attempt > 0 && current.status == "sending")) return
         val started = current.begin()
         memory.roomSends[pending.roomUid] = started
         val attempt = started.attempt
@@ -1580,7 +1580,9 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     onPreviewAttachment = { attachment, done ->
                         controller.previewAttachment(attachment, done)
                     },
-                    onRetryPending = { activeSpace?.uid?.let { memory.roomSends[it] }?.takeIf { it.status in setOf("uncertain", "rejected") }?.let(::sendPendingRoom) },
+                    onRetryPending = roomPending?.takeIf { !it.retryBlocked && it.status in setOf("uncertain", "rejected") }?.let { captured ->
+                        { sendPendingRoom(captured) }
+                    },
                     rejectedSendReason = roomPending?.rejectionReason,
                     onDismissRejectedSend = roomPending?.takeIf { it.canDismiss }?.let { captured ->
                         {
@@ -1783,7 +1785,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                             java.util.UUID.randomUUID().toString(), peer, sentDraft.text.trim(),
                             encrypted, sentDraft, sending = false))
                     },
-                    onRetryPendingSend = dmPending?.takeIf { it.plainAttachment == null && !it.sending && durableE2eePending.isEmpty() }?.let { pending ->
+                    onRetryPendingSend = dmPending?.takeIf { it.plainAttachment == null && !it.sending && !it.retryBlocked && durableE2eePending.isEmpty() }?.let { pending ->
                         { sendPendingMessenger(pending) }
                     },
                     rejectedSendReason = dmPending?.takeIf { it.plainAttachment == null }?.rejectionReason,
@@ -2506,7 +2508,7 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
     onAttach: (android.net.Uri) -> Unit, onVoiceNote: (java.io.File) -> Unit,
     onSaveAttachment: (PubChatApi.Attachment, android.net.Uri, (String?) -> Unit) -> Unit,
     onPreviewAttachment: (PubChatApi.Attachment, (java.io.File?, String?) -> Unit) -> Unit,
-    onVoiceError: (String) -> Unit, onRetryPending: () -> Unit, onSend: () -> Unit,
+    onVoiceError: (String) -> Unit, onRetryPending: (() -> Unit)?, onSend: () -> Unit,
     rejectedSendReason: String? = null, onDismissRejectedSend: (() -> Unit)? = null,
 
     onReport: ((ru.pubchat.app.core.network.MessageReportTarget) -> Unit)? = null) {
@@ -2785,7 +2787,7 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
         }
         if (rejectedSendReason != null && onDismissRejectedSend != null) {
             RejectedSendActions(rejectedSendReason, connection == "connected", onRetryPending, onDismissRejectedSend)
-        } else if (messages.any { it.uid.startsWith("local:") && it.deliveryState == "uncertain" }) {
+        } else if (onRetryPending != null && messages.any { it.uid.startsWith("local:") && it.deliveryState == "uncertain" }) {
             TextButton(onClick = onRetryPending, enabled = connection == "connected",
                 modifier = Modifier.fillMaxWidth()) {
                 Text("Нет подтверждения отправки · Повторить")
@@ -3253,14 +3255,15 @@ internal fun MessengerChatContent(
                         if (encryption?.canUseLegacyTransport != true) Text("Режим не подтверждён как обычный. Отправка заблокирована.")
                     }
                     pending.rejectionReason?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (pending.retryBlocked) Text("Удалите отклонённый файл и выберите другое вложение. Текстовый черновик сохранён.", style = MaterialTheme.typography.bodySmall)
                     if (pending.attachmentAttempted && pending.rejectionReason == null) Text("Если подтверждение потеряно, проверьте историю. Повтор использует тот же идентификатор.", style = MaterialTheme.typography.bodySmall)
                     androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onClick = onSendPlainAttachment, enabled = sameDialog && plainReady) {
+                        if (!pending.retryBlocked) TextButton(onClick = onSendPlainAttachment, enabled = sameDialog && plainReady) {
                             Text(if (sending) "Ожидаем подтверждения…" else if (pending.attachmentAttempted) "Повторить отправку" else "Отправить без E2EE")
                         }
                         TextButton(onClick = onDiscardPlainAttachment, enabled = !sending &&
                             (!pending.attachmentAttempted || pending.rejectionReason != null)) {
-                            Text(if (pending.attachmentAttempted) "Снять ожидание" else "Отмена")
+                            Text(if (pending.retryBlocked) "Удалить вложение" else if (pending.attachmentAttempted) "Снять ожидание" else "Отмена")
                         }
                     }
                 }

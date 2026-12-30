@@ -18,6 +18,7 @@ internal data class PendingMessengerSend(
     val priorUncertainAttempt: Boolean = false,
     val plainAttachment: PlainMessageAttachment? = null,
     val attachmentAttempted: Boolean = false,
+    val retryBlocked: Boolean = false,
 ) {
     fun canRetryEncrypted(peerUid: String, draft: String): Boolean =
         encrypted && this.peerUid == peerUid && this.text == draft.trim()
@@ -52,7 +53,10 @@ internal class PendingMessengerBook(
     }
     fun begin(send: PendingMessengerSend): Boolean {
         val old = entries[send.peerUid]
-        if (old != null && old.frontId != send.frontId) return false
+        // Attachments must still be staged; a captured callback cannot
+        // recreate an attachment after the user has removed it.
+        if (send.retryBlocked || (send.plainAttachment != null && old == null)) return false
+        if (old != null && (old.frontId != send.frontId || old.retryBlocked)) return false
         if (entries.values.any { it.frontId == send.frontId && it.peerUid != send.peerUid }) return false
         entries[send.peerUid] = (old ?: send).copy(
             sending = true, attempt = (old?.attempt ?: 0) + 1, rejectionReason = null,
@@ -76,7 +80,8 @@ internal class PendingMessengerBook(
         // delayed negative frame cannot establish the newest attempt failed.
         if (!failure.definitive || old.priorUncertainAttempt || (attempt == null && old.attempt > 1))
             return uncertain(frontId, attempt)
-        entries[old.peerUid] = old.copy(sending = false, rejectionReason = failure.message)
+        entries[old.peerUid] = old.copy(sending = false, rejectionReason = failure.message,
+            retryBlocked = old.retryBlocked || failure.permanentPayload)
         return true
     }
     fun dismissRejected(peer: String, frontId: String): Boolean {
