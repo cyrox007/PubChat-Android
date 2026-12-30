@@ -155,4 +155,79 @@ class PendingMessengerSendTest {
         assertTrue(book.confirm("attachment", "peer", drafts))
         assertEquals("Текстовый черновик", drafts.read("peer"))
     }
+
+    @Test fun definitiveUploadErrorsReleaseRejectedAttachmentWithoutLosingTextDraft() {
+        val errors = mapOf(
+            "upload_content_mismatch" to "Содержимое файла не соответствует его типу",
+            "upload_type_not_allowed" to "Этот тип файла не поддерживается",
+            "upload_too_large" to "Файл превышает допустимый размер",
+        )
+        for ((code, reason) in errors) {
+            val drafts = DraftMemory()
+            drafts.write("peer", "Черновик до вложения")
+            val book = PendingMessengerBook()
+            val attachment = PlainMessageAttachment.prepare(
+                "owner", "peer", "fixture.pdf", "application/pdf", byteArrayOf(1, 2, 3)
+            )
+            val pending = PendingMessengerSend("old-id", "peer", "", plainAttachment = attachment)
+            assertTrue(code, book.stageAttachment(pending))
+            assertTrue(code, book.begin(requireNotNull(book.get("peer"))))
+            val failure = realtimeSendFailure("error", code)
+            assertTrue(code, failure.definitive)
+            assertEquals(reason, failure.message)
+            assertTrue(code, book.fail("old-id", failure))
+            assertFalse(requireNotNull(book.get("peer")).sending)
+            assertEquals(reason, book.get("peer")?.rejectionReason)
+            drafts.write("peer", "Новая редакция")
+            assertFalse(book.discardUnsentOrRejectedAttachment("other", "old-id"))
+            assertFalse(book.discardUnsentOrRejectedAttachment("peer", "wrong-id"))
+            assertTrue(code, book.discardUnsentOrRejectedAttachment("peer", "old-id"))
+            assertEquals("Новая редакция", drafts.read("peer"))
+            assertNull(book.get("peer"))
+            assertTrue(book.begin(PendingMessengerSend("new-id", "peer", drafts.read("peer"),
+                draftSnapshot = drafts.snapshot("peer"))))
+            assertFalse(book.confirm("old-id", "peer", drafts))
+            assertEquals("new-id", book.get("peer")?.frontId)
+            assertEquals("Новая редакция", drafts.read("peer"))
+            assertTrue(book.confirm("new-id", "peer", drafts))
+            assertEquals("", drafts.read("peer"))
+        }
+    }
+
+    @Test fun uploadRejectionCannotReleaseAnEarlierUncertainAttachmentOrSpaceSend() {
+        for (code in listOf("upload_content_mismatch", "upload_type_not_allowed", "upload_too_large")) {
+            for (duplicate in listOf("duplicate_pending", "duplicate_ignored")) {
+                assertFalse(realtimeSendFailure(duplicate, code).definitive)
+            }
+            val book = PendingMessengerBook()
+            val file = PlainMessageAttachment.prepare("owner", "peer", "fixture.pdf", "application/pdf", byteArrayOf(1))
+            val pending = PendingMessengerSend("original", "peer", "", plainAttachment = file)
+            assertTrue(book.stageAttachment(pending))
+            assertTrue(book.begin(requireNotNull(book.get("peer"))))
+            assertTrue(book.uncertain("original", 1))
+            assertTrue(book.begin(requireNotNull(book.get("peer"))))
+            val failure = realtimeSendFailure("error", code)
+            assertTrue(book.fail("original", failure))
+            assertFalse(book.discardUnsentOrRejectedAttachment("peer", "original"))
+            assertFalse(book.begin(PendingMessengerSend("different", "peer", "Новый")))
+            assertEquals("original", book.get("peer")?.frontId)
+
+            val drafts = DraftMemory()
+            drafts.write("room", "Черновик")
+            val first = RoomPendingSend("room-id", "room", "Черновик", null,
+                draftSnapshot = drafts.snapshot("room")).begin()
+            val rejected = requireNotNull(first.fail(failure))
+            assertTrue(rejected.canDismiss)
+            assertEquals("Черновик", drafts.read("room"))
+            assertEquals("room-id", rejected.frontId)
+            val uncertain = requireNotNull(first.fail(SendFailure("Нет подтверждения"), 1))
+            val retry = uncertain.begin()
+            assertNull(retry.fail(failure, 1))
+            val rejectedRetry = requireNotNull(retry.fail(failure, 2))
+            assertFalse(rejectedRetry.canDismiss)
+            assertEquals("room-id", rejectedRetry.frontId)
+            assertEquals("Черновик", drafts.read("room"))
+            assertFalse(requireNotNull(rejected.begin().fail(failure)).canDismiss)
+        }
+    }
 }

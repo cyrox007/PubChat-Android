@@ -19,11 +19,17 @@ internal fun realtimeSendFailure(frameType: String, errorType: String): SendFail
         "invalid_receiver" -> "Получатель недоступен"
         "reply_target_unavailable" -> "Сообщение для ответа недоступно"
         "unsupported_content_type" -> "Тип сообщения недоступен"
+        "upload_content_mismatch" -> "Содержимое файла не соответствует его типу"
+        "upload_type_not_allowed" -> "Этот тип файла не поддерживается"
+        "upload_too_large" -> "Файл превышает допустимый размер"
         else -> "Отправка не подтверждена сервером"
     }
     val definitive = frameType == "error" && errorType in setOf(
         "dm_not_allowed", "conversation_requires_e2ee", "capability_restricted",
         "invalid_receiver", "reply_target_unavailable", "unsupported_content_type",
+        // These are emitted by the shared upload validator before either
+        // PrivateMessage.create_private_message or Message.create_message.
+        "upload_content_mismatch", "upload_type_not_allowed", "upload_too_large",
     )
     return SendFailure(reason, definitive)
 }
