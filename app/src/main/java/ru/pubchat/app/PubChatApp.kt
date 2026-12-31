@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalDensity
 import ru.pubchat.app.core.DraftMemory
 import ru.pubchat.app.core.DraftIdentity
 import ru.pubchat.app.core.realtime.SendFailure
+import ru.pubchat.app.core.realtime.dispatchSpaceText
 import ru.pubchat.app.core.realtime.RoomPendingSend
 import ru.pubchat.app.core.unreadAfterMessage
 import ru.pubchat.app.core.realtime.PendingMessengerBook
@@ -963,12 +964,13 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 } else failRoom(pending.roomUid, pending.frontId,
                     failure ?: SendFailure("Ответ не подтверждён сервером"), attempt)
             }
-        } else if (!controller.sendSpaceMessage(
-                pending.text, state.accountUid, state.displayName, frontId = pending.frontId
-            )) {
-            failRoom(pending.roomUid, pending.frontId, SendFailure(
-                "Соединение ещё не готово. Сообщение не отправлено.", true), attempt)
-        } else chatError = null
+        } else {
+            val failure = dispatchSpaceText {
+                controller.sendSpaceMessage(pending.text, state.accountUid, state.displayName, frontId = pending.frontId)
+            }
+            if (failure != null) failRoom(pending.roomUid, pending.frontId, failure, attempt)
+            else chatError = null
+        }
     }
 
     fun decryptDialogMessages(peerUid: String, items: List<PubChatApi.ChatMessage>) {

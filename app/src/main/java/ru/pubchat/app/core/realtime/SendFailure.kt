@@ -12,6 +12,12 @@ data class SendFailure(
     val notDispatched: Boolean = false,
 )
 
+/** An ordinary Space text send returning false proves non-dispatch for
+ * this exact attempt, never for a previous attempt awaiting its server echo. */
+internal fun dispatchSpaceText(sendSpaceMessage: () -> Boolean): SendFailure? =
+    if (sendSpaceMessage()) null else SendFailure(
+        "Соединение ещё не готово. Сообщение не отправлено.", definitive = true, notDispatched = true)
+
 /** Only correlated, pre-persistence backend error types are definitive.
  * Space's generic failure can also follow a successful write; keep its ID. */
 internal fun realtimeSendFailure(frameType: String, errorType: String): SendFailure {

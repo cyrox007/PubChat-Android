@@ -313,6 +313,103 @@ class ChatImeAndBackTest {
         compose.onNodeWithContentDescription("Отправка не подтверждена", useUnmergedTree = true).assertExists()
     }
 
+    /** First refusal comes from the actual unconnected controller while the
+     * composer still sees connected. Retry and correlated server rejection
+     * are deterministic synthetic events; no account or network is needed. */
+    @Test fun spaceUnqueuedFirstAttemptThenServerRefusalDoesNotBlockNextDraft() {
+        lateinit var controller: AppController
+        compose.activityRule.scenario.onActivity { controller = AppController(it) }
+        try {
+            val drafts = ru.pubchat.app.core.DraftMemory(mutableStateMapOf())
+            val room = PubChatApi.SpaceSummary("space-local", "Локальный отказ", null, null, null, "active", "member", null)
+            val owner = "owner-fixture"
+            drafts.write(room.uid, "Первое сообщение")
+            drafts.write("other-room", "Чужой черновик")
+            var pending by mutableStateOf<ru.pubchat.app.core.realtime.RoomPendingSend?>(null)
+            var sequence = 0
+            var actualQueued: Boolean? = null
+            val attempts = mutableListOf<String>()
+            fun dispatch() {
+                val started = requireNotNull(pending).begin()
+                pending = started
+                attempts += started.frontId
+                val failure = ru.pubchat.app.core.realtime.dispatchSpaceText {
+                    if (started.frontId == "room-1" && started.attempt == 1) {
+                        // This is the real sendSpaceMessage false branch, using
+                        // the same dispatch mapping as sendPendingRoom.
+                        controller.sendSpaceMessage(started.text, owner, "Тест", frontId = started.frontId)
+                            .also { actualQueued = it }
+                    } else true // synthetic acceptance of the later transport attempt
+                }
+                if (failure != null) pending = started.fail(failure, started.attempt)
+            }
+
+            compose.setContent {
+                PubChatTheme(darkTheme = false) {
+                    val current = pending
+                    val local = current?.let {
+                        PubChatApi.ChatMessage(uid = "local:${it.frontId}", frontId = it.frontId, content = it.text,
+                            senderUid = owner, senderName = "Тест", createdAt = it.createdAt,
+                            contentType = "text", deliveryState = it.status)
+                    }
+                    SpaceChatContent(room, listOfNotNull(local), owner, "connected", null,
+                        drafts.read(room.uid), { drafts.write(room.uid, it) }, null, current?.status == "sending",
+                        {}, {}, {}, {}, { _, _, done -> done(null) }, { _, done -> done(null, null) },
+                        {}, ::dispatch, onSend = {
+                            if (pending == null) {
+                                val snap = drafts.snapshot(room.uid)
+                                pending = ru.pubchat.app.core.realtime.RoomPendingSend(
+                                    "room-${++sequence}", room.uid, snap.text, null, draftSnapshot = snap)
+                                dispatch()
+                            }
+                        }, rejectedSendReason = current?.rejectionReason,
+                        onDismissRejectedSend = current?.takeIf { it.canDismiss }?.let { captured ->
+                            { if (pending?.frontId == captured.frontId && pending?.canDismiss == true) pending = null }
+                        })
+                }
+            }
+
+            compose.onNodeWithContentDescription("Отправить сообщение").performClick()
+            compose.runOnIdle {
+                assertEquals(false, actualQueued)
+                val first = requireNotNull(pending)
+                assertEquals("room-1", first.frontId)
+                assertEquals("rejected", first.status)
+                assertTrue(first.currentAttemptNotDispatched)
+                assertTrue(first.canDismiss)
+            }
+            compose.onNodeWithText("Повторить отправку").performClick()
+            compose.runOnIdle {
+                assertEquals(listOf("room-1", "room-1"), attempts)
+                val retry = requireNotNull(pending)
+                assertEquals(2, retry.attempt)
+                assertFalse(retry.priorTransportAttempt)
+                assertFalse(retry.priorUncertainAttempt)
+                pending = retry.fail(ru.pubchat.app.core.realtime.realtimeSendFailure("error", "capability_restricted"))
+                assertTrue(requireNotNull(pending).canDismiss)
+            }
+            compose.onNodeWithContentDescription("Отправка отклонена", useUnmergedTree = true).assertExists()
+            compose.onNodeWithTag("chat-composer-input").performTextReplacement("Новая редакция")
+            compose.onNodeWithTag("dismiss-rejected-send").performClick()
+            compose.runOnIdle {
+                assertNull(pending)
+                assertEquals("Новая редакция", drafts.read(room.uid))
+                assertEquals("Чужой черновик", drafts.read("other-room"))
+            }
+            compose.onNodeWithContentDescription("Отправить сообщение").performClick()
+            compose.runOnIdle {
+                assertEquals(listOf("room-1", "room-1", "room-2"), attempts)
+                val next = requireNotNull(pending)
+                assertEquals("room-2", next.frontId)
+                assertEquals("Новая редакция", next.text)
+                assertEquals("sending", next.status)
+                assertEquals("Чужой черновик", drafts.read("other-room"))
+            }
+        } finally {
+            compose.runOnUiThread { controller.close() }
+        }
+    }
+
     /**
      * R03-P2: exercise the real native Space composer, retry button and Back
      * through a real unconnected AppController for the second attempt. The
@@ -364,10 +461,11 @@ class ChatImeAndBackTest {
                 if (dispatched.size == 1) return // first socket accepted, ACK intentionally delayed
                 // This invokes the actual sendSpaceMessage path (no underlying
                 // socket); a false result is definitive for THIS attempt only.
-                val queued = controller.sendSpaceMessage(started.text, owner, "Тест", frontId = started.frontId)
-                localRetryQueued = queued
-                if (!queued) markFailure(started.frontId, ru.pubchat.app.core.realtime.SendFailure(
-                    "Соединение ещё не готово. Сообщение не отправлено.", true), started.attempt)
+                val failure = ru.pubchat.app.core.realtime.dispatchSpaceText {
+                    controller.sendSpaceMessage(started.text, owner, "Тест", frontId = started.frontId)
+                        .also { localRetryQueued = it }
+                }
+                if (failure != null) markFailure(started.frontId, failure, started.attempt)
             }
             fun receiveOwnAck(frame: org.json.JSONObject) {
                 val incoming = requireNotNull(ru.pubchat.app.core.network.parseChatMessage(frame))
@@ -438,6 +536,7 @@ class ChatImeAndBackTest {
                 assertEquals(false, localRetryQueued)
                 val retained = requireNotNull(pendingByRoom[room.uid])
                 assertTrue(retained.priorUncertainAttempt)
+                assertTrue(retained.currentAttemptNotDispatched)
                 assertEquals(front, retained.frontId)
                 assertEquals(2, retained.attempt)
                 assertEquals("uncertain", retained.status)

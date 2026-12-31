@@ -292,11 +292,39 @@ class PendingMessengerSendTest {
 
     @Test fun localSpaceRejectionThenFirstActualServerRefusalIsDismissible() {
         val first = RoomPendingSend("room-id", "room", "Текст", null).begin()
-        val local = requireNotNull(first.fail(SendFailure("Соединение ещё не готово", true, notDispatched = true), first.attempt))
+        var writes = 0
+        // Use the ordinary Space dispatch mapping, not a manually set origin flag.
+        val failure = requireNotNull(dispatchSpaceText { writes++; false })
+        val local = requireNotNull(first.fail(failure, first.attempt))
         val retry = local.begin()
-        assertTrue(requireNotNull(retry.fail(realtimeSendFailure("error", "capability_restricted"))).canDismiss)
+        assertNull(dispatchSpaceText { writes++; true })
+        val rejected = requireNotNull(retry.fail(realtimeSendFailure("error", "capability_restricted")))
+        assertEquals(2, writes)
+        assertEquals(first.frontId, rejected.frontId)
+        assertTrue(rejected.canDismiss)
+        assertTrue(local.currentAttemptNotDispatched)
+        assertFalse(retry.priorTransportAttempt)
     }
 
+
+    @Test fun spaceLocalFailureCannotResolveAnEarlierUncertainTransport() {
+        val first = RoomPendingSend("fixed-room", "room", "Текст", null).begin()
+        assertNull(dispatchSpaceText { true })
+        val uncertain = requireNotNull(first.fail(SendFailure("Нет подтверждения"), first.attempt))
+        val retry = uncertain.begin()
+        val failure = requireNotNull(dispatchSpaceText { false })
+        assertNull(retry.fail(failure, first.attempt))
+        val locallyUnsent = requireNotNull(retry.fail(failure, retry.attempt))
+        assertTrue(locallyUnsent.currentAttemptNotDispatched)
+        assertTrue(locallyUnsent.priorUncertainAttempt)
+        assertFalse(locallyUnsent.canDismiss)
+        val third = locallyUnsent.begin()
+        assertNull(dispatchSpaceText { true })
+        val denied = requireNotNull(third.fail(realtimeSendFailure("error", "capability_restricted")))
+        assertEquals(first.frontId, denied.frontId)
+        assertEquals("uncertain", denied.status)
+        assertFalse(denied.canDismiss)
+    }
 
     @Test fun localFailureAfterUnknownTransportDoesNotReleaseIdentityEvenAfterFurtherRetry() {
         val book = PendingMessengerBook()
