@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalDensity
 import ru.pubchat.app.core.DraftMemory
 import ru.pubchat.app.core.DraftIdentity
 import ru.pubchat.app.core.realtime.SendFailure
+import ru.pubchat.app.core.realtime.dispatchSpaceText
 import ru.pubchat.app.core.realtime.RoomPendingSend
 import ru.pubchat.app.core.unreadAfterMessage
 import ru.pubchat.app.core.realtime.PendingMessengerBook
@@ -150,27 +151,25 @@ enum class AppSection { SPACES, PEOPLE, FRIENDSHIPS, MESSENGER, PROFILE, PERSON,
 
 @Composable
 fun PubChatApp(controller: AppController, deepLink: PubChatDeepLink? = null, onDeepLinkConsumed: () -> Unit = {}, incomingAction: IncomingCallAction? = null, onCallActionConsumed: () -> Unit = {}) {
-    var state by remember { mutableStateOf<AppState>(AppState.Booting) }
-    LaunchedEffect(controller) { controller.bootstrap { state = it } }
-    DisposableEffect(controller) { onDispose { controller.close() } }
+    LaunchedEffect(controller) { controller.startBootstrap() }
 
-    when (val current = state) {
+    when (val current = controller.uiState) {
         AppState.Booting -> LoadingScreen()
         AppState.Recovering -> LoadingScreen(
             retry = {
-                state = AppState.Booting
-                controller.bootstrap { state = it }
+                controller.updateUiState(AppState.Booting)
+                controller.bootstrap(controller::updateUiState)
             },
             exit = {
-                state = AppState.Booting
-                controller.logout { state = it }
+                controller.updateUiState(AppState.Booting)
+                controller.logout(controller::updateUiState)
             },
         )
         is AppState.SignedOut -> AuthScreen(
             controller = controller,
             error = current.error,
-            onLogin = { identifier, password, done -> controller.login(identifier, password) { state = it; done() } },
-            onRegister = { handle, name, email, password, intent, done -> controller.register(handle, name, email, password, intent) { state = it; done() } },
+            onLogin = { identifier, password -> controller.login(identifier, password, controller::updateUiState) },
+            onRegister = { handle, name, email, password, intent -> controller.register(handle, name, email, password, intent, controller::updateUiState) },
         )
         is AppState.SignedIn -> {
             // Keep only the signed-in account's session memory; distinct immutable Personas
@@ -180,7 +179,7 @@ fun PubChatApp(controller: AppController, deepLink: PubChatDeepLink? = null, onD
             val firstSection = if (scopes.isEmpty()) AppSection.SPACES else AppSection.PROFILE
             val memory = scopes.getOrPut(identity) { ChatDraftScope() }
             key(identity) {
-                AuthenticatedShell(current, controller, memory, firstSection, deepLink, onDeepLinkConsumed, incomingAction, onCallActionConsumed) { state = it }
+                AuthenticatedShell(current, controller, memory, firstSection, deepLink, onDeepLinkConsumed, incomingAction, onCallActionConsumed, controller::updateUiState)
             }
         }
     }
@@ -230,18 +229,35 @@ private fun LoadingScreen(retry: (() -> Unit)? = null, exit: (() -> Unit)? = nul
 private fun AuthScreen(
     controller: AppController,
     error: String?,
-    onLogin: (String, String, () -> Unit) -> Unit,
-    onRegister: (String, String, String, String, String, () -> Unit) -> Unit,
+    onLogin: (String, String) -> Unit,
+    onRegister: (String, String, String, String, String) -> Unit,
 ) {
-    var registration by remember { mutableStateOf(false) }
-    var identifier by remember { mutableStateOf("") }
-    var handle by remember { mutableStateOf("") }
-    var name by remember { mutableStateOf("") }
-    var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var confirmation by remember { mutableStateOf("") }
-    var intent by remember { mutableStateOf("open") }
-    var submitting by remember { mutableStateOf(false) }
+    val form=controller.authForm
+    val registration by form::registration
+    var identifier by form::identifier
+    var handle by form::handle
+    var name by form::name
+    var email by form::email
+    var password by form::password
+    var confirmation by form::confirmation
+    var intent by form::intent
+    val submitting by form::submitting
+    val registrationPolicy by form::registrationPolicy
+    var retrySeconds by remember { mutableStateOf(form.remainingSeconds()) }
+    fun refreshPolicy() {
+        val generation=form.beginPolicyRequest() ?: return
+        controller.loadRegistrationPolicy { form.completePolicyRequest(generation,it) }
+    }
+    LaunchedEffect(registration) {
+        if (registration) refreshPolicy()
+    }
+    LaunchedEffect(form.retryUntilElapsed) {
+        do {
+            retrySeconds=form.remainingSeconds()
+            if(retrySeconds>0) kotlinx.coroutines.delay(250)
+        } while(retrySeconds>0)
+    }
+    val violatesPolicy = AuthFormRules.violatesPolicy(password,registrationPolicy)
     var handleAvailability by remember { mutableStateOf<Boolean?>(null) }
     var handleChecking by remember { mutableStateOf(false) }
     var handleCheckError by remember { mutableStateOf(false) }
@@ -261,36 +277,23 @@ private fun AuthScreen(
             }
         }
     }
-    val canSubmit = !submitting && if (registration) {
-        AuthFormRules.canRegisterConfirmed(handle, name, password, confirmation) && AuthFormRules.validOptionalEmail(email) && handleAvailability != false && !handleChecking
-    } else {
-        AuthFormRules.canLogin(identifier, password)
-    }
+    val canSubmit = retrySeconds == 0L && form.canSubmit(handleAvailability,handleChecking)
     val registrationHint = if (registration) {
         AuthFormRules.registrationHint(handle, name, password)
     } else null
 
     fun selectMode(nextRegistration: Boolean) {
-        if (submitting || registration == nextRegistration) return
-        registration = nextRegistration
-        // Never keep a password entered in one auth flow when switching modes.
-        password = ""
-        confirmation = ""
+        form.selectMode(nextRegistration)
     }
 
     NestedBackHandler(enabled = registration && !submitting) { selectMode(false) }
 
     fun submit() {
-        if (!canSubmit) return
-        submitting = true
+        if (!form.beginSubmission(handleAvailability,handleChecking)) return
         if (registration) {
-            onRegister(handle.trim(), name.trim(), email.trim(), password, intent) {
-                submitting = false
-            }
+            onRegister(handle.trim(), name.trim(), email.trim(), password, intent)
         } else {
-            onLogin(identifier.trim(), password) {
-                submitting = false
-            }
+            onLogin(identifier.trim(), password)
         }
     }
 
@@ -371,7 +374,7 @@ private fun AuthScreen(
                     )
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
-                        password, { password = it.take(128) }, Modifier.fillMaxWidth(),
+                        password, { password = it }, Modifier.fillMaxWidth(),
                         label = { Text("Пароль") },
                         visualTransformation = PasswordVisualTransformation(), singleLine = true,
                         enabled = !submitting,
@@ -413,13 +416,20 @@ private fun AuthScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
-                        password, { password = it.take(128) }, Modifier.fillMaxWidth(),
+                        password, { password = it }, Modifier.fillMaxWidth(),
                         label = { Text("Пароль") },
-                        supportingText = { Text("От 8 до 128 символов") },
+                        supportingText = { Text(when {
+                            registrationPolicy?.maxUtf8Bytes == 72 -> "До 72 байт UTF-8, без нулевого символа. Сейчас ${AuthFormRules.passwordBytes(password)} байт; кириллица и emoji занимают несколько байтов."
+                            registrationPolicy != null -> "От 8 до 128 символов"
+                            else -> "От 8 до 128 символов. Требование сервера пока не подтверждено."
+                        }) },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true, enabled = !submitting,
-                        isError = password.isNotEmpty() && password.length < 8,
+                        isError = violatesPolicy || (password.isNotEmpty() && AuthFormRules.passwordCharacters(password) !in 8..128),
                     )
+                    if (violatesPolicy) {
+                        TextButton(onClick = { refreshPolicy() }) { Text("Обновить требования сервера") }
+                    }
                     if (password.isNotEmpty()) {
                         val strength = AuthFormRules.passwordStrength(password)
                         androidx.compose.material3.LinearProgressIndicator(
@@ -438,7 +448,7 @@ private fun AuthScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
-                        confirmation, { confirmation = it.take(128) }, Modifier.fillMaxWidth(),
+                        confirmation, { confirmation = it }, Modifier.fillMaxWidth(),
                         label = { Text("Повтор пароля") },
                         supportingText = {
                             if (confirmation.isNotEmpty()) Text(
@@ -501,7 +511,7 @@ private fun AuthScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(if (submitting) "Подключаем…" else if (registration) "Создать аккаунт" else "Войти")
+                    Text(if (submitting) "Подключаем…" else if (retrySeconds > 0) "Повторить через $retrySeconds с" else if (registration) "Создать аккаунт" else "Войти")
                 }
             }
         }
@@ -928,11 +938,11 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
         val current = memory.roomSends[pending.roomUid]?.takeIf { it.frontId == pending.frontId } ?: return
         if (connection != "connected") {
             if (current.attempt == 0) failRoom(current.roomUid, current.frontId,
-                SendFailure("Соединение ещё не готово. Сообщение не отправлено.", true), current.attempt)
+                SendFailure("Соединение ещё не готово. Сообщение не отправлено.", true, notDispatched = true), current.attempt)
             return
         }
         // The initial optimistic record has attempt 0. Never double-dispatch an active attempt.
-        if (current.attempt > 0 && current.status == "sending") return
+        if (current.retryBlocked || (current.attempt > 0 && current.status == "sending")) return
         val started = current.begin()
         memory.roomSends[pending.roomUid] = started
         val attempt = started.attempt
@@ -954,12 +964,13 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                 } else failRoom(pending.roomUid, pending.frontId,
                     failure ?: SendFailure("Ответ не подтверждён сервером"), attempt)
             }
-        } else if (!controller.sendSpaceMessage(
-                pending.text, state.accountUid, state.displayName, frontId = pending.frontId
-            )) {
-            failRoom(pending.roomUid, pending.frontId, SendFailure(
-                "Соединение ещё не готово. Сообщение не отправлено.", true), attempt)
-        } else chatError = null
+        } else {
+            val failure = dispatchSpaceText {
+                controller.sendSpaceMessage(pending.text, state.accountUid, state.displayName, frontId = pending.frontId)
+            }
+            if (failure != null) failRoom(pending.roomUid, pending.frontId, failure, attempt)
+            else chatError = null
+        }
     }
 
     fun decryptDialogMessages(peerUid: String, items: List<PubChatApi.ChatMessage>) {
@@ -1580,7 +1591,9 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                     onPreviewAttachment = { attachment, done ->
                         controller.previewAttachment(attachment, done)
                     },
-                    onRetryPending = { activeSpace?.uid?.let { memory.roomSends[it] }?.takeIf { it.status in setOf("uncertain", "rejected") }?.let(::sendPendingRoom) },
+                    onRetryPending = roomPending?.takeIf { !it.retryBlocked && it.status in setOf("uncertain", "rejected") }?.let { captured ->
+                        { sendPendingRoom(captured) }
+                    },
                     rejectedSendReason = roomPending?.rejectionReason,
                     onDismissRejectedSend = roomPending?.takeIf { it.canDismiss }?.let { captured ->
                         {
@@ -1746,7 +1759,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                             } == true && generation == dmEncryptionGeneration && dmEncryption?.canUseLegacyTransport == true &&
                                 !dmEncryptionLoading && dmEncryptionError == null
                         }) { queued, error ->
-                            if (!queued && memory.dmSends.fail(pending.frontId, SendFailure(error ?: "Файл не отправлен", true), attempt)
+                            if (!queued && memory.dmSends.fail(pending.frontId, SendFailure(error ?: "Файл не отправлен", true, notDispatched = true), attempt)
                                 && isActiveDialog(peer)) {
                                 messengerError = error ?: "Файл не отправлен"
                                 checkMessengerEncryption(peer)
@@ -1783,7 +1796,7 @@ private fun AuthenticatedShell(state: AppState.SignedIn, controller: AppControll
                             java.util.UUID.randomUUID().toString(), peer, sentDraft.text.trim(),
                             encrypted, sentDraft, sending = false))
                     },
-                    onRetryPendingSend = dmPending?.takeIf { it.plainAttachment == null && !it.sending && durableE2eePending.isEmpty() }?.let { pending ->
+                    onRetryPendingSend = dmPending?.takeIf { it.plainAttachment == null && !it.sending && !it.retryBlocked && durableE2eePending.isEmpty() }?.let { pending ->
                         { sendPendingMessenger(pending) }
                     },
                     rejectedSendReason = dmPending?.takeIf { it.plainAttachment == null }?.rejectionReason,
@@ -2506,7 +2519,7 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
     onAttach: (android.net.Uri) -> Unit, onVoiceNote: (java.io.File) -> Unit,
     onSaveAttachment: (PubChatApi.Attachment, android.net.Uri, (String?) -> Unit) -> Unit,
     onPreviewAttachment: (PubChatApi.Attachment, (java.io.File?, String?) -> Unit) -> Unit,
-    onVoiceError: (String) -> Unit, onRetryPending: () -> Unit, onSend: () -> Unit,
+    onVoiceError: (String) -> Unit, onRetryPending: (() -> Unit)?, onSend: () -> Unit,
     rejectedSendReason: String? = null, onDismissRejectedSend: (() -> Unit)? = null,
 
     onReport: ((ru.pubchat.app.core.network.MessageReportTarget) -> Unit)? = null) {
@@ -2785,7 +2798,7 @@ internal fun SpaceChatContent(space: PubChatApi.SpaceSummary?, messages: List<Pu
         }
         if (rejectedSendReason != null && onDismissRejectedSend != null) {
             RejectedSendActions(rejectedSendReason, connection == "connected", onRetryPending, onDismissRejectedSend)
-        } else if (messages.any { it.uid.startsWith("local:") && it.deliveryState == "uncertain" }) {
+        } else if (onRetryPending != null && messages.any { it.uid.startsWith("local:") && it.deliveryState == "uncertain" }) {
             TextButton(onClick = onRetryPending, enabled = connection == "connected",
                 modifier = Modifier.fillMaxWidth()) {
                 Text("Нет подтверждения отправки · Повторить")
@@ -3253,14 +3266,15 @@ internal fun MessengerChatContent(
                         if (encryption?.canUseLegacyTransport != true) Text("Режим не подтверждён как обычный. Отправка заблокирована.")
                     }
                     pending.rejectionReason?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (pending.retryBlocked) Text("Удалите отклонённый файл и выберите другое вложение. Текстовый черновик сохранён.", style = MaterialTheme.typography.bodySmall)
                     if (pending.attachmentAttempted && pending.rejectionReason == null) Text("Если подтверждение потеряно, проверьте историю. Повтор использует тот же идентификатор.", style = MaterialTheme.typography.bodySmall)
                     androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onClick = onSendPlainAttachment, enabled = sameDialog && plainReady) {
+                        if (!pending.retryBlocked) TextButton(onClick = onSendPlainAttachment, enabled = sameDialog && plainReady) {
                             Text(if (sending) "Ожидаем подтверждения…" else if (pending.attachmentAttempted) "Повторить отправку" else "Отправить без E2EE")
                         }
                         TextButton(onClick = onDiscardPlainAttachment, enabled = !sending &&
                             (!pending.attachmentAttempted || pending.rejectionReason != null)) {
-                            Text(if (pending.attachmentAttempted) "Снять ожидание" else "Отмена")
+                            Text(if (pending.retryBlocked) "Удалить вложение" else if (pending.attachmentAttempted) "Снять ожидание" else "Отмена")
                         }
                     }
                 }

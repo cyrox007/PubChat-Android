@@ -18,6 +18,9 @@ internal data class PendingMessengerSend(
     val priorUncertainAttempt: Boolean = false,
     val plainAttachment: PlainMessageAttachment? = null,
     val attachmentAttempted: Boolean = false,
+    val retryBlocked: Boolean = false,
+    val priorTransportAttempt: Boolean = false,
+    val currentAttemptNotDispatched: Boolean = false,
 ) {
     fun canRetryEncrypted(peerUid: String, draft: String): Boolean =
         encrypted && this.peerUid == peerUid && this.text == draft.trim()
@@ -52,13 +55,19 @@ internal class PendingMessengerBook(
     }
     fun begin(send: PendingMessengerSend): Boolean {
         val old = entries[send.peerUid]
-        if (old != null && old.frontId != send.frontId) return false
+        // Attachments must still be staged; a captured callback cannot
+        // recreate an attachment after the user has removed it.
+        if (send.retryBlocked || (send.plainAttachment != null && old == null)) return false
+        if (old != null && (old.frontId != send.frontId || old.retryBlocked)) return false
         if (entries.values.any { it.frontId == send.frontId && it.peerUid != send.peerUid }) return false
         entries[send.peerUid] = (old ?: send).copy(
             sending = true, attempt = (old?.attempt ?: 0) + 1, rejectionReason = null,
             attachmentAttempted = (old ?: send).plainAttachment != null,
             priorUncertainAttempt = old?.priorUncertainAttempt == true ||
-                (old != null && old.attempt > 0 && old.rejectionReason == null),
+                (old != null && old.attempt > 0 && old.rejectionReason == null && !old.currentAttemptNotDispatched),
+            priorTransportAttempt = old?.priorTransportAttempt == true ||
+                (old != null && old.attempt > 0 && !old.currentAttemptNotDispatched),
+            currentAttemptNotDispatched = false,
         )
         return true
     }
@@ -72,11 +81,17 @@ internal class PendingMessengerBook(
     fun fail(frontId: String, failure: SendFailure, attempt: Int? = null): Boolean {
         val old = find(frontId) ?: return false
         if (attempt != null && old.attempt != attempt) return false
-        // WebSocket failures have only frontId, not attempt. After a retry a
-        // delayed negative frame cannot establish the newest attempt failed.
-        if (!failure.definitive || old.priorUncertainAttempt || (attempt == null && old.attempt > 1))
+        // An unversioned WS error can only be attributed to the current
+        // attempt when no previous attempt could have entered transport.
+        // The exact local callback is the only evidence of non-dispatch.
+        val local = failure.definitive && failure.notDispatched && attempt != null
+        val updated = old.copy(currentAttemptNotDispatched = old.currentAttemptNotDispatched || local)
+        if (!failure.definitive || old.priorUncertainAttempt || (attempt == null && old.priorTransportAttempt)) {
+            if (local) entries[old.peerUid] = updated
             return uncertain(frontId, attempt)
-        entries[old.peerUid] = old.copy(sending = false, rejectionReason = failure.message)
+        }
+        entries[old.peerUid] = updated.copy(sending = false, rejectionReason = failure.message,
+            retryBlocked = old.retryBlocked || failure.permanentPayload)
         return true
     }
     fun dismissRejected(peer: String, frontId: String): Boolean {

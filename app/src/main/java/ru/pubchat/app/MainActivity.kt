@@ -39,6 +39,7 @@ fun parsePubChatDeepLink(uri: Uri?): PubChatDeepLink? {
 data class IncomingCallAction(val kind: String, val callUid: String)
 
 class MainActivity : ComponentActivity() {
+    private lateinit var controller: AppController
     private val callAction = mutableStateOf<IncomingCallAction?>(null)
     private fun resolveCallAction(intent: Intent?): IncomingCallAction? {
         val kind = when (intent?.action) {
@@ -69,7 +70,7 @@ class MainActivity : ComponentActivity() {
         destination.value = parsePubChatDeepLink(intent?.data)
         callAction.value = resolveCallAction(intent)
         configureLockScreen(callAction.value != null)
-        val controller = AppController(applicationContext)
+        controller = lastCustomNonConfigurationInstance as? AppController ?: AppController(applicationContext)
         setContent {
             PubChatTheme {
                 PubChatApp(controller, destination.value, { destination.value = null }, callAction.value) {
@@ -78,6 +79,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    // Non-configuration instance is memory-only; no passwords in Bundle or disk.
+    override fun onRetainCustomNonConfigurationInstance(): Any? = if (::controller.isInitialized) controller else null
+
+    override fun onDestroy() {
+        if (::controller.isInitialized && !isChangingConfigurations) controller.close()
+        super.onDestroy()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {

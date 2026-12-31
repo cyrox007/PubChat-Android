@@ -91,13 +91,91 @@ class IntegratedChatFeaturesTest {
         compose.runOnIdle {
             assertEquals(listOf("file-fixed", "file-fixed"), dispatched)
             assertTrue(book.get("a")!!.priorUncertainAttempt)
+            assertTrue(book.fail("file-fixed", realtimeSendFailure("error", "upload_content_mismatch")))
+            assertNull(book.get("a")?.rejectionReason)
+        }
+        compose.onNodeWithText("Удалить вложение").assertDoesNotExist()
+        compose.onNodeWithText("Снять ожидание").assertIsNotEnabled()
+        compose.runOnIdle {
+            drafts.write("a", "Новая редакция А")
             assertTrue(book.confirm("file-fixed", "a", drafts))
             assertNull(book.get("a"))
-            assertEquals("Текст А", drafts.read("a"))
+            assertEquals("Новая редакция А", drafts.read("a"))
             assertEquals("Текст Б", drafts.read("b"))
         }
         compose.onNodeWithText("fixture.pdf").assertDoesNotExist()
         compose.onNodeWithContentDescription("Отправить сообщение").assertIsEnabled()
+    }
+
+    @Test fun permanentUploadRejectionRemovesRetryButKeepsDraftAndPicker() = exerciseRejectedUpload(localFirst = false)
+
+    @Test fun locallyUnsentUploadRetryUsesSameIdAndPermanentRejectionReleasesComposer() =
+        exerciseRejectedUpload(localFirst = true)
+
+    private fun exerciseRejectedUpload(localFirst: Boolean) {
+        val owner = "owner"
+        val peer = PubChatApi.DialogSummary("peer", "Собеседник", "peer", null, null, null, 0)
+        val ordinary = MessengerEncryptionStatus(ConversationSystemPolicy.OPTIONAL, ConversationEffectiveMode.PLAINTEXT, false)
+        val drafts = DraftMemory(mutableStateMapOf())
+        drafts.write("peer", "Черновик")
+        val book = PendingMessengerBook(mutableStateMapOf())
+        val file = PlainMessageAttachment.prepare(owner, "peer", "fixture.pdf", "application/pdf", byteArrayOf(1))
+        assertTrue(book.stageAttachment(PendingMessengerSend("file-fixed", "peer", "", plainAttachment = file)))
+        val dispatched = mutableListOf<String>()
+        compose.setContent {
+            PubChatTheme(darkTheme = false) {
+                val pending = book.get("peer")
+                MessengerChatContent(peer, emptyList(), emptyMap(), { _, done -> done(null, null) },
+                    e2eeReceiveError = null, onRetryE2ee = {}, pendingEncryptedIds = emptyList(),
+                    pendingEncryptedLoading = false, onRetryPendingEncrypted = {}, currentAccountUid = owner,
+                    connection = "connected", error = null, encryption = ordinary, encryptionLoading = false,
+                    encryptionError = null, privacyExpanded = false, onClosePrivacy = {},
+                    sending = pending?.sending == true, onEncryptionRetry = {}, directoryStatus = null,
+                    directoryBusy = false, directoryChanged = false, onCheckDirectory = {},
+                    onAcknowledgeDirectory = {}, onSaveAttachment = { _, _, done -> done(null) },
+                    onPreviewAttachment = { _, done -> done(null, null) }, onEncryptedAttach = {},
+                    draft = drafts.read("peer"), onDraft = { drafts.write("peer", it) },
+                    selectedUid = null, onSelect = {}, actionMode = null, actionDraft = "",
+                    onActionMode = {}, onActionDraft = {}, onSend = {
+                        val text = drafts.snapshot("peer")
+                        assertTrue(book.begin(PendingMessengerSend("text-new", "peer", text.text, draftSnapshot = text)))
+                        dispatched += "text-new"
+                    }, onAction = {}, plainPending = pending?.takeIf { it.plainAttachment != null },
+                    canSelectPlainAttachment = pending == null && !book.hasPlainAttachment(),
+                    onSendPlainAttachment = {
+                        val entry = requireNotNull(book.get("peer"))
+                        assertTrue(book.begin(entry))
+                        dispatched += entry.frontId
+                    }, onDiscardPlainAttachment = {
+                        book.get("peer")?.let { book.discardUnsentOrRejectedAttachment("peer", it.frontId) }
+                    })
+            }
+        }
+        compose.onNodeWithText("Отправить без E2EE").assertIsEnabled().performClick()
+        if (localFirst) {
+            // Exact callback: the policy preflight rejected before dispatch.
+            compose.runOnIdle {
+                assertTrue(book.fail("file-fixed", SendFailure("Политика изменилась", true, notDispatched = true), 1))
+                assertEquals(listOf("file-fixed"), dispatched)
+            }
+            compose.onNodeWithText("Политика изменилась").assertIsDisplayed()
+            compose.onNodeWithText("Повторить отправку").assertIsEnabled().performClick()
+        }
+        val expectedAttempts = if (localFirst) listOf("file-fixed", "file-fixed") else listOf("file-fixed")
+        compose.runOnIdle {
+            assertTrue(book.fail("file-fixed", realtimeSendFailure("error", "upload_content_mismatch")))
+            assertEquals(expectedAttempts, dispatched)
+        }
+        compose.onNodeWithText("Повторить отправку").assertDoesNotExist()
+        compose.onNodeWithText("Удалить вложение").assertIsEnabled().performClick()
+        compose.onNodeWithContentDescription("Выбрать обычное вложение без E2EE").assertIsEnabled()
+        compose.onNodeWithTag("chat-composer-input").assertTextEquals("Черновик")
+        compose.onNodeWithContentDescription("Отправить сообщение").assertIsEnabled().performClick()
+        compose.runOnIdle {
+            assertEquals(expectedAttempts + "text-new", dispatched)
+            assertFalse(book.confirm("file-fixed", "peer", drafts))
+            assertTrue(book.confirm("text-new", "peer", drafts))
+        }
     }
 
     @Test fun canonicalReplayReportAndSafetyDisclosureKeepTheirBoundaries() {
